@@ -144,7 +144,7 @@ class _ServerListPageState extends State<ServerListPage> {
         children: [
           Row(
             children: [
-              Icon(FluentIcons.t_v_monitor, size: 36, color: p.accent),
+              ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.asset('assets/brand/chaichai.png', width: 44, height: 44, filterQuality: FilterQuality.medium)),
               const SizedBox(width: 12),
               Text('服务器', style: context.type.titleLarge),
               const SizedBox(width: 16),

@@ -185,16 +185,16 @@ function ServersTab({ state, reload }) {
   const [edit, setEdit] = useState(state.purpose === 'server' && !state.servers.length ? {} : null);
   const [busy, run] = useAction();
   if (edit) return html`<${ServerForm} initial=${edit} onDone=${() => { setEdit(null); reload(); }} />`;
-  return html`<article><header class="row"><h3 class="grow">服务器（${state.servers.length}）</h3><button class="small" onClick=${() => setEdit({})}>添加服务器</button></header>
+  return html`<article><header class="row"><h3 class="grow">服务器 · ${state.servers.length}</h3><button class="small" onClick=${() => setEdit({})}>添加服务器</button></header>
     <div class="list">${state.servers.map(s => html`<div>
-      <div class="meta"><strong>${s.alias || s.host} ${s.active ? html`<span class="chip">当前</span>` : ''}</strong>
-        <span class="muted">${s.displayAddress} · ${s.loggedIn ? s.username : '未登录'}${s.backupRoutes.length ? ' · ' + s.backupRoutes.length + ' 条备用线路' : ''}</span></div>
+      <div class="meta"><strong>${s.alias || s.host}${s.active ? html`<span class="chip on">当前</span>` : ''}${!s.loggedIn ? html`<span class="chip warn">未登录</span>` : ''}</strong>
+        <span class="muted">${s.displayAddress.replace(/^https?:\/\//, '')}${s.loggedIn ? ' · ' + s.username : ''}${s.backupRoutes.length ? ' · 备用 ' + s.backupRoutes.length : ''}</span></div>
       <button class="small secondary outline" aria-busy=${busy === 't' + s.id} onClick=${() => run('t' + s.id, async () => { const r = await api(`/api/servers/${encodeURIComponent(s.id)}/test`, { method: 'POST' }); pushToast(`连接成功 ${r.ms} ms · ${r.name} ${r.version}`); })}>测试</button>
       ${s.loggedIn && !s.active ? html`<button class="small secondary" onClick=${() => run('a', async () => { await api(`/api/servers/${encodeURIComponent(s.id)}/activate`, { method: 'POST' }); await reload(); }, '电视已切换')}>切换</button>` : null}
-      ${s.backupRoutes.length ? html`<select class="small" style="width:auto;margin:0" value=${s.activeBackupRouteId || ''} onChange=${e => run('r', async () => { await api(`/api/servers/${encodeURIComponent(s.id)}/route`, { method: 'POST', body: { routeId: e.target.value } }); await reload(); }, '已切换线路')}>
+      ${s.backupRoutes.length ? html`<select class="small" style="width:auto;margin:0" aria-label="线路" value=${s.activeBackupRouteId || ''} onChange=${e => run('r', async () => { await api(`/api/servers/${encodeURIComponent(s.id)}/route`, { method: 'POST', body: { routeId: e.target.value } }); await reload(); }, '已切换线路')}>
         <option value="">主线路</option>${s.backupRoutes.map(r => html`<option value=${r.id}>${r.alias}</option>`)}</select>` : null}
       <button class="small secondary" onClick=${() => setEdit(s)}>编辑</button>
-      <button class="small secondary outline" onClick=${() => confirm(`删除「${s.alias || s.host}」？`) && run('d', async () => { await api('/api/servers/' + encodeURIComponent(s.id), { method: 'DELETE' }); await reload(); }, '已删除')}>删除</button>
+      <button class="small danger" onClick=${() => confirm(`删除「${s.alias || s.host}」？此操作无法撤销。`) && run('d', async () => { await api('/api/servers/' + encodeURIComponent(s.id), { method: 'DELETE' }); await reload(); }, '已删除')}>删除</button>
     </div>`)}</div>
     ${!state.servers.length ? html`<p class="muted">还没有保存的服务器</p>` : null}
   </article>`;
@@ -255,27 +255,30 @@ function NodesTab({ state, reload }) {
   const load = useCallback(async () => { if (!m.running) { setGroups(null); return; } try { setGroups((await api('/api/mihomo/proxies')).groups); } catch (e) { pushToast(e.message, 'bad'); } }, [m.running]);
   useEffect(() => { load(); }, [load]);
   const test = g => run('d' + g, async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(g)}/delay`); setDelays({ ...delays, ...(r.delays || {}) }); });
-  return html`<article><header><h3>mihomo ${m.version}</h3></header>
+  return html`<article><header class="row"><h3 class="grow">应用内代理</h3>${m.running ? html`<span class="chip ok">运行中</span>` : html`<span class="chip">未运行</span>`}</header>
     <p class="muted">节点只用于本应用自己的请求（媒体服务器、弹幕、字幕、Trakt 等）。不开启 VPN，不修改系统代理，不监听局域网。</p>
-    <p>状态：${m.running ? html`<span class="ok">运行中</span>` : html`<span class="muted">未运行</span>`} ${m.coreVersion ? html`<small class="muted">${m.coreVersion}</small>` : ''}
-      ${m.error ? html`<br/><small class="bad">${m.error}</small>` : ''}</p>
-    ${m.boundary ? html`<p class="muted">监听：${m.boundary.listener}；TUN：关；允许局域网：关；系统代理：未修改</p>` : null}
-    <p class="muted">应用网络出口：${{ direct: '直连', proxy: '自定义代理', mihomo: '内置 mihomo 节点' }[m.netMode]}（在「设置 > 网络与代理」切换）</p>
+    ${m.error ? html`<p class="bad">${m.error}</p>` : null}
+    <dl class="kv">
+      <dt>核心</dt><dd>mihomo ${m.version}</dd>
+      <dt>应用出口</dt><dd>${{ direct: '直连', proxy: '自定义代理', mihomo: 'mihomo 节点' }[m.netMode]}</dd>
+      ${m.boundary ? html`<dt>监听</dt><dd class="mono">${m.boundary.listener}</dd>` : null}
+      <dt>TUN / 局域网 / 系统代理</dt><dd>关 / 关 / 未修改</dd>
+    </dl>
     <div class="row">${m.running
-      ? html`<button class="secondary" aria-busy=${busy === 'stop'} onClick=${() => run('stop', async () => { await api('/api/mihomo/stop', { method: 'POST' }); await reload(); })}>停止</button>
-             <button class="secondary outline" aria-busy=${busy === 'upd'} onClick=${() => run('upd', async () => { await api('/api/mihomo/update', { method: 'POST' }); await load(); }, '订阅已更新')}>更新订阅</button>`
+      ? html`<button class="secondary outline" aria-busy=${busy === 'upd'} onClick=${() => run('upd', async () => { await api('/api/mihomo/update', { method: 'POST' }); await load(); }, '订阅已更新')}>更新订阅</button>
+             <button class="danger" aria-busy=${busy === 'stop'} onClick=${() => run('stop', async () => { await api('/api/mihomo/stop', { method: 'POST' }); await reload(); })}>停止</button>`
       : html`<button aria-busy=${busy === 'start'} onClick=${() => run('start', async () => { await api('/api/mihomo/start', { method: 'POST' }); await reload(); })}>启动</button>`}</div>
   </article>
   <article><header><h3>订阅</h3></header>
     <p class="muted">当前：${m.subscriptionSet ? (m.subscriptionHost || '已设置') : '未设置'}${m.source === 'yaml' ? '（正在使用自定义配置）' : ''}</p>
     <div class="row"><input class="grow" type="url" placeholder="https://.../clash 订阅地址" value=${sub} onInput=${e => setSub(e.target.value)} autocapitalize="off" />
-      <button aria-busy=${busy === 'sub'} onClick=${() => run('sub', async () => { await api('/api/mihomo/subscription', { method: 'POST', body: { url: sub } }); setSub(''); await reload(); }, '已保存订阅')}>保存</button></div>
+      <button disabled=${!/^https?:\/\/./.test(sub)} aria-busy=${busy === 'sub'} onClick=${() => run('sub', async () => { await api('/api/mihomo/subscription', { method: 'POST', body: { url: sub } }); setSub(''); await reload(); }, '已保存订阅')}>保存</button></div>
   </article>
-  ${groups ? groups.map(g => html`<article><header class="row"><h3 class="grow">${g.name} <small class="muted">${g.type}${g.now ? ' · ' + g.now : ''}</small></h3>
+  ${groups ? groups.map(g => html`<article><header class="row"><h3 class="grow">${g.name}<br/><small class="muted">${g.selectable ? '当前' : '自动选择'}：${g.now || '无'}</small></h3>
       <button class="small secondary outline" aria-busy=${busy === 'd' + g.name} onClick=${() => test(g.name)}>测速</button></header>
-    ${g.all.map(n => html`<span class="node ${n.name === g.now ? 'now' : ''}" role=${g.selectable ? 'button' : undefined}
+    <div class="nodes">${g.all.map(n => html`<span class="node ${n.name === g.now ? 'now' : ''}" role=${g.selectable ? 'button' : undefined}
         onClick=${() => g.selectable && run('s', async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(g.name)}`, { method: 'PUT', body: { name: n.name } }); setGroups(r.groups); }, '已切换到 ' + n.name)}>
-      ${n.name} ${delays[n.name] ?? n.delay ? html`<small class=${(delays[n.name] ?? n.delay) < 300 ? 'ok' : 'warn'}>${delays[n.name] ?? n.delay}ms</small>` : ''}</span>`)}
+      ${n.name} ${delays[n.name] ?? n.delay ? html`<small class=${(delays[n.name] ?? n.delay) < 300 ? 'ok' : 'warn'}>${delays[n.name] ?? n.delay}ms</small>` : ''}</span>`)}</div>
   </article>`) : null}
   <article><header><h3>自定义配置（高级）</h3></header>
     <p class="muted">粘贴完整 YAML。电视会强制改写入站设置：只保留带密码的本机监听，删除其他端口、监听器、TUN、DNS 监听和局域网访问，并先用 mihomo -t 校验。</p>
@@ -341,10 +344,10 @@ function SyncTab({ state, reload }) {
 
 // ------------------------------------------------------------------ shell --
 const TABS = [
-  ['servers', '服务器'], ['settings', '设置'], ['danmaku', '弹幕源'], ['search', '搜索/推送'],
-  ['nodes', '节点'], ['fonts', '字体'], ['sync', '同步/其他'],
+  ['servers', '服务器'], ['settings', '设置'], ['danmaku', '弹幕'], ['search', '搜索'],
+  ['nodes', '节点'], ['fonts', '字体'], ['sync', '同步'],
 ];
-const PURPOSE_TAB = { server: 'servers', search: 'search', danmaku: 'danmaku', mihomo: 'nodes', fonts: 'fonts', webdav: 'sync', trakt: 'settings' };
+const PURPOSE_TAB = { settings: 'settings', server: 'servers', search: 'search', danmaku: 'danmaku', mihomo: 'nodes', fonts: 'fonts', webdav: 'sync', trakt: 'settings' };
 
 function Console() {
   const [state, setState] = useState(null);
@@ -371,7 +374,7 @@ function Console() {
     sync: html`<${SyncTab} state=${state} reload=${reload} />`,
   }[tab];
   return html`<main>
-    <header class="top"><h1>柴柴TV <small>${state.app.version}</small></h1><button class="small secondary outline" onClick=${logout}>断开</button></header>
+    <header class="top"><img src="/icon.png" alt="" width="36" height="36" /><h1>柴柴TV<small>手机控制</small></h1><button class="small ghost" onClick=${() => confirm('断开这台手机？之后需要重新扫码。') && logout()}>断开</button></header>
     ${error ? html`<p class="bad">状态未更新：${error.message}</p>` : null}
     ${body}
     <nav class="tabs" aria-label="分类">${TABS.map(([id, label]) => html`<button aria-current=${tab === id ? 'page' : undefined} onClick=${() => { setTab(id); window.scrollTo(0, 0); }}>${label}</button>`)}</nav>
@@ -392,8 +395,8 @@ function Gate({ onPaired, message }) {
     finally { setBusy(false); }
   }, [onPaired, message]);
   useEffect(() => { attempt(); const f = () => attempt(); window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f); }, [attempt]);
-  return html`<main class="boot"><article style="max-width:420px"><h3>柴柴TV 手机控制</h3><p aria-busy=${busy}>${busy ? '正在配对' : msg}</p>
-    <p class="muted">在电视的「设置 > 手机控制」或任何「扫码」按钮处打开二维码，再用手机相机扫描。</p></article></main>`;
+  return html`<main class="boot"><article style="max-width:420px"><img class="brand-mark" src="/icon.png" alt="柴柴TV" width="88" height="88" /><h3>柴柴TV 手机控制</h3><p aria-busy=${busy}>${busy ? '正在配对' : msg}</p>
+    <p class="muted">在电视上打开「设置 › 手机控制」，<br/>或点任何「扫码」按钮，再用手机相机扫描。</p></article></main>`;
 }
 
 function App() {

@@ -254,6 +254,7 @@ class ConsoleServer {
     '/vendor/preact-htm.mjs': ('vendor/preact-htm.mjs', 'text/javascript; charset=utf-8'),
     '/vendor/pico.min.css': ('vendor/pico.min.css', 'text/css; charset=utf-8'),
     '/favicon.svg': ('favicon.svg', 'image/svg+xml'),
+    '/icon.png': ('icon.png', 'image/png'),
   };
 
   Map<String, dynamic> _serverJson(ServerConfig s) => {
