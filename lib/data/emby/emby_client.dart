@@ -178,6 +178,14 @@ class EmbyClient {
       if (server.isLoggedIn) _unauthorized.add(server);
       throw EmbyException('登录已失效，请重新登录', status: s, url: '$apiBase$path');
     }
+    if (s >= 300 && s < 400) {
+      // API redirects are not followed (auth headers must not leave the server); tell the
+      // user which address to enter instead of a bare status code.
+      final loc = Uri.tryParse(r.headers.value('location') ?? '');
+      final target = loc == null ? null : Uri.parse('$apiBase$path').resolveUri(loc);
+      final hint = target == null || target.host.isEmpty ? '' : '：${target.scheme}://${target.host}${target.hasPort ? ':${target.port}' : ''}';
+      throw EmbyException('服务器地址发生跳转$hint，请在服务器设置里改成跳转后的地址', status: s, url: '$apiBase$path');
+    }
     if (s < 200 || s >= 300) throw EmbyException('服务器返回 $s', status: s, url: '$apiBase$path');
     return r.data;
   }
