@@ -183,6 +183,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   KeyEventResult _onBack() {
+    // Home stays mounted under pushed pages (library, detail, settings…). Its back listener
+    // must only act while home itself is on top; otherwise let the router pop normally.
+    if (ModalRoute.of(context)?.isCurrent == false) return KeyEventResult.ignored;
     if (_tab != HomeTab.media) {
       setState(() => _tab = HomeTab.media);
       _tabNodes[HomeTab.media]!.requestFocus();
@@ -200,11 +203,11 @@ class _HomePageState extends State<HomePage> {
   Future<void> _confirmExit() async {
     final r = await showTvDialog<String>(
       context,
-      title: '是否退出软件',
-      content: const Text('可以直接退出，或回到服务器列表切换其他服务器。'),
+      title: '退出柴柴TV？',
+      content: const Text('也可以回到服务器列表，切换到其他服务器。'),
       actions: (c) => [
         TvButton(label: '退出软件', danger: true, onPressed: () => Navigator.of(c).pop('exit')),
-        TvButton(label: '退回服务页', onPressed: () => Navigator.of(c).pop('servers')),
+        TvButton(label: '切换服务器', onPressed: () => Navigator.of(c).pop('servers')),
         TvButton(label: '取消', autofocus: true, onPressed: () => Navigator.of(c).pop()),
       ],
     );

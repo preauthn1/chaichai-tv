@@ -570,6 +570,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<bool> _onBack() async {
+    if (ModalRoute.of(context)?.isCurrent == false) return false;
     if (_skipPrompt != null) {
       setState(() => _skipPrompt = null);
       return true;

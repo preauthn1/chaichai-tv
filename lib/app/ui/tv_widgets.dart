@@ -64,6 +64,10 @@ class _TvFocusableState extends State<TvFocusable> {
     }
     if (e is KeyRepeatEvent) return KeyEventResult.handled;
     if (e is KeyUpEvent) {
+      // Only a press that started here counts. When OK opens a dialog or page on key-down,
+      // its key-up lands on the new autofocused control; acting on it would pick that
+      // control at once and close the dialog again ("flashes and disappears").
+      if (_downAt == null) return KeyEventResult.ignored;
       final held = _downAt == null ? Duration.zero : DateTime.now().difference(_downAt!);
       _downAt = null;
       if (held > const Duration(milliseconds: 600) && widget.onLongPress != null) {
@@ -88,6 +92,7 @@ class _TvFocusableState extends State<TvFocusable> {
         focusNode: widget.focusNode,
         onKeyEvent: _handle,
         onFocusChange: (f) {
+          if (!f) _downAt = null;
           setState(() => _focused = f);
           widget.onFocus?.call(f);
           if (f && widget.ensureVisible) {
