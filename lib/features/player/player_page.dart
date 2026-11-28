@@ -22,6 +22,7 @@ import '../../data/store/settings.dart' as st;
 import 'danmaku_layer.dart';
 import 'danmaku_loader.dart';
 import 'media3_engine.dart';
+import 'media_relay.dart';
 import 'playback.dart';
 
 /// Full-screen player (mpv via media_kit) with danmaku overlay, track/version menus,
@@ -53,6 +54,8 @@ class _PlayerPageState extends State<PlayerPage> {
   PlaybackPlan? _plan;
   MediaStream? _audio, _subtitle;
   String? _error, _errorDetail;
+  MediaProxyRelay? _relay;
+  final _mpvLog = <String>[];
   bool _loading = true, _buffering = true, _firstFrame = false;
   _Overlay _overlay = _Overlay.none;
   Timer? _hideTimer, _tick, _report;
@@ -118,6 +121,12 @@ class _PlayerPageState extends State<PlayerPage> {
         if (c) unawaited(_onCompleted());
       }),
       _player.stream.error.listen(_onError),
+      _player.stream.log.listen((l) {
+        if (l.level == 'error' || l.level == 'warn') {
+          _mpvLog.add('[${l.prefix}] ${l.text}');
+          if (_mpvLog.length > 40) _mpvLog.removeAt(0);
+        }
+      }),
     ]);
     _tick = Timer.periodic(const Duration(milliseconds: 100), (_) => _onTick());
     if (s.s('ui.netSpeed') != 'off') widget.svc.netSpeed.acquire();
@@ -136,6 +145,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _report?.cancel();
     _seekCommit?.cancel();
     unawaited(_player.dispose());
+    unawaited(_relay?.close());
     if (_ownClient) _client?.close();
     if (app.settings.s('ui.netSpeed') != 'off') widget.svc.netSpeed.release();
     unawaited(WakelockPlus.disable());
@@ -200,8 +210,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _openUrl(String url, Map<String, String> headers, Duration start) async {
-    await _player.open(mk.Media(url, httpHeaders: headers, start: start > Duration.zero ? start : null), play: true);
-    await _player.setRate(_speed);
+    _mpvLog.clear();
     final np = _player.platform;
     if (np is mk.NativePlayer) {
       final s = app.settings;
@@ -220,10 +229,23 @@ class _PlayerPageState extends State<PlayerPage> {
         await np.setProperty('sub-font', widget.svc.fonts.selectedName ?? '');
       }
       // Local proxy so mpv's own HTTP requests follow the app's network setting.
+      // mpv cannot answer mihomo's 407 challenge (no realm), so credentials are added by a
+      // loopback relay that forwards only to this server's hosts.
       final proxy = _server == null ? null : app.proxyForServer(_server!);
-      if (proxy != null) await np.setProperty('http-proxy', proxy.url);
+      if (proxy != null) {
+        _relay ??= await MediaProxyRelay.start(proxy);
+        await np.setProperty('http-proxy', _relay!.url);
+      } else {
+        await np.setProperty('http-proxy', '');
+      }
       if (_server?.trustAllCerts == true) await np.setProperty('tls-verify', 'no');
+      await np.setProperty('network-timeout', '30');
+      // HTTPS servers behind CDNs: let mpv reconnect instead of failing on a dropped range.
+      await np.setProperty('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5');
     }
+    // Properties above (proxy, TLS) must be in place before the stream is opened.
+    await _player.open(mk.Media(url, httpHeaders: headers, start: start > Duration.zero ? start : null), play: true);
+    await _player.setRate(_speed);
   }
 
   /// Map Emby stream indexes onto mpv track ids (mpv ids are 1-based per type).
@@ -358,8 +380,14 @@ class _PlayerPageState extends State<PlayerPage> {
       unawaited(_retry());
       return;
     }
-    _fail('播放失败：$e', detail: _plan == null ? null : '方法: ${_plan!.method}\n地址: ${_plan!.url.replaceAll(RegExp(r'(api_key|ApiKey)=[^&]+'), r'$1=***')}');
+    final via = _relay != null ? '经由代理（${app.settings.s('net.mode') == 'mihomo' ? 'mihomo 节点' : '自定义代理'}）' : '直连';
+    _fail(
+      '播放失败：$e',
+      detail: [if (_plan != null) '方法: ${_plan!.method} · $via', if (_plan != null) '地址: ${_redact(_plan!.url)}', if (_mpvLog.isNotEmpty) '播放器日志:\n${_mpvLog.map(_redact).join('\n')}'].join('\n'),
+    );
   }
+
+  static String _redact(String t) => t.replaceAll(RegExp(r'((?:api_key|ApiKey|X-Emby-Token|Token)[=:]\s*"?)[^&"\s,]+', caseSensitive: false), r'$1***');
 
   void _fail(String msg, {String? detail}) {
     if (!mounted) return;
@@ -1144,7 +1172,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Widget _errorView(Palette p) => Center(
     child: Container(
-      width: 560,
+      width: 760,
       padding: const EdgeInsets.all(Tv.gapLarge),
       decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(Tv.radius)),
       child: FocusScope(
@@ -1155,11 +1183,15 @@ class _PlayerPageState extends State<PlayerPage> {
           children: [
             Text('播放失败', style: context.type.subtitle),
             const SizedBox(height: 8),
-            Text(_error!, maxLines: 4, overflow: TextOverflow.ellipsis, style: context.type.body),
-            if (_errorDetail != null)
+            Text(_error!, maxLines: 3, overflow: TextOverflow.ellipsis, style: context.type.body),
+            if (_errorDetail != null && _errorDetail!.isNotEmpty)
               PadTop(
                 8,
-                child: Text(_errorDetail!, maxLines: 4, overflow: TextOverflow.ellipsis, style: context.type.caption),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 220),
+                  // Focusable so the remote can scroll through the whole log.
+                  child: _ErrorDetail(text: _errorDetail!),
+                ),
               ),
             const SizedBox(height: 16),
             Wrap(
@@ -1198,3 +1230,50 @@ class _PlayerPageState extends State<PlayerPage> {
 
 /// Options of a choice setting as (value, label) pairs.
 List<(Object, String)> settingIndexOptions(String key) => [for (final o in st.settingIndex[key]!.options) (o.value, o.label)];
+
+class _ErrorDetail extends StatefulWidget {
+  const _ErrorDetail({required this.text});
+  final String text;
+  @override
+  State<_ErrorDetail> createState() => _ErrorDetailState();
+}
+
+class _ErrorDetailState extends State<_ErrorDetail> {
+  final _scroll = ScrollController();
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.pal;
+    return TvFocusable(
+      scale: 1,
+      onKey: (n, e) {
+        if (e is KeyUpEvent || !_scroll.hasClients) return KeyEventResult.ignored;
+        final k = e.logicalKey;
+        final d = k == LogicalKeyboardKey.arrowDown ? 60.0 : (k == LogicalKeyboardKey.arrowUp ? -60.0 : 0.0);
+        if (d == 0) return KeyEventResult.ignored;
+        final t = (_scroll.offset + d).clamp(0.0, _scroll.position.maxScrollExtent);
+        if (t == _scroll.offset) return KeyEventResult.ignored;
+        _scroll.jumpTo(t);
+        return KeyEventResult.handled;
+      },
+      builder: (c, f) => Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: p.bg,
+          borderRadius: BorderRadius.circular(Tv.radius - 2),
+          border: Border.all(color: f ? p.focus : p.stroke, width: f ? 2 : 1),
+        ),
+        child: SingleChildScrollView(
+          controller: _scroll,
+          child: SelectableText(widget.text, style: context.type.caption?.copyWith(fontFamily: 'monospace', height: 1.4)),
+        ),
+      ),
+    );
+  }
+}
