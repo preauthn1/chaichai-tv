@@ -89,7 +89,7 @@ jobs:
             MANI=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")
             printf '%s\n' "$MANI" | grep -E 'extractNativeLibs|LEANBACK|banner|package=' || true
             case "$MANI" in *LEANBACK_LAUNCHER*) ;; *) echo "manifest lacks LEANBACK_LAUNCHER" >&2; exit 1;; esac
-            case "$MANI" in *extractNativeLibs*0xffffffff*) ;; *) echo "manifest lacks extractNativeLibs=true" >&2; exit 1;; esac
+            case "$MANI" in *"extractNativeLibs(0x010104ea)=true"*|*extractNativeLibs*0xffffffff*) ;; *) echo "manifest lacks extractNativeLibs=true" >&2; exit 1;; esac
             cp "$APK" "build/delivery/ChaiChaiTV-${abi}-${GITHUB_SHA::10}.apk"
           done
           printf 'commit=%s\nrun=%s\nref=%s\ncert_sha256=%s\nmihomo=v1.19.34\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_REF" "$EXPECTED_CERT_SHA256" > build/provenance/BUILD_INFO.txt
