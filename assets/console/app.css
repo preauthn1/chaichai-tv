@@ -1,0 +1,64 @@
+:root {
+  --pico-font-size: 100%;
+  --cc-accent: #d29454;
+  --cc-bg: #110c09;
+  --cc-surface: #1a1512;
+  --cc-raised: #33261d;
+  --cc-stroke: #4a3728;
+  --cc-text: #f2f4f7;
+  --cc-muted: #b1bac7;
+}
+[data-theme="dark"] {
+  --pico-background-color: var(--cc-bg);
+  --pico-card-background-color: var(--cc-surface);
+  --pico-card-sectioning-background-color: var(--cc-raised);
+  --pico-primary: var(--cc-accent);
+  --pico-primary-background: var(--cc-accent);
+  --pico-primary-border: var(--cc-accent);
+  --pico-primary-hover: #e3a865;
+  --pico-primary-hover-background: #e3a865;
+  --pico-primary-inverse: #1a1210;
+  --pico-form-element-background-color: #221a15;
+  --pico-form-element-border-color: var(--cc-stroke);
+  --pico-muted-color: var(--cc-muted);
+  --pico-color: var(--cc-text);
+}
+body { background: radial-gradient(1200px 600px at 0 0, #25170f 0, var(--cc-bg) 60%) fixed; min-height: 100vh; }
+main { max-width: 760px; margin: 0 auto; padding: 0 14px calc(90px + env(safe-area-inset-bottom)); }
+.boot { display: grid; place-items: center; min-height: 80vh; }
+header.top { position: sticky; top: 0; z-index: 5; padding: 12px 0 8px; background: linear-gradient(var(--cc-bg) 70%, transparent); display: flex; align-items: center; gap: 10px; }
+header.top h1 { font-size: 1.15rem; margin: 0; flex: 1; }
+header.top small { color: var(--pico-muted-color); }
+nav.tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 6; display: flex; overflow-x: auto; gap: 4px; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); background: rgba(17, 12, 9, .96); border-top: 1px solid var(--cc-stroke); scrollbar-width: none; }
+nav.tabs::-webkit-scrollbar { display: none; }
+nav.tabs button { flex: 0 0 auto; margin: 0; padding: 6px 12px; font-size: .85rem; border-radius: 999px; background: transparent; border: 1px solid transparent; color: var(--cc-muted); }
+nav.tabs button[aria-current="page"] { background: var(--cc-raised); color: var(--cc-text); border-color: var(--cc-accent); }
+article { padding: 14px 16px; margin: 12px 0; border-radius: 14px; }
+article > header { margin: -14px -16px 12px; padding: 10px 16px; border-radius: 14px 14px 0 0; }
+article h3 { font-size: 1rem; margin: 0; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.row > * { margin: 0; }
+.grow { flex: 1 1 160px; }
+.muted { color: var(--pico-muted-color); font-size: .85rem; }
+.ok { color: #5bc27a; }
+.bad { color: #ff6b6b; }
+.warn { color: #f2c94c; }
+.chip { display: inline-block; padding: 1px 8px; font-size: .75rem; border-radius: 999px; background: var(--cc-raised); border: 1px solid var(--cc-stroke); }
+.list > div { display: flex; gap: 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--cc-stroke); }
+.list > div:last-child { border-bottom: 0; }
+.list .meta { flex: 1; min-width: 0; }
+.list .meta strong, .list .meta span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.small, [role="button"].small { padding: 4px 10px; font-size: .8rem; width: auto; margin: 0; }
+label.switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
+label.switch input { margin: 0; }
+.setting { margin-bottom: 14px; }
+.setting label { margin-bottom: 4px; font-weight: 600; font-size: .92rem; }
+.setting .help { font-size: .78rem; color: var(--pico-muted-color); margin-top: -4px; margin-bottom: 6px; }
+.toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 9; background: var(--cc-raised); border: 1px solid var(--cc-stroke); padding: 8px 14px; border-radius: 10px; max-width: 90vw; }
+.toast.bad { border-color: #ff6b6b; }
+.node { display: inline-flex; gap: 6px; align-items: center; padding: 6px 10px; margin: 4px; border-radius: 10px; border: 1px solid var(--cc-stroke); background: #221a15; font-size: .85rem; cursor: pointer; }
+.node.now { border-color: var(--cc-accent); background: var(--cc-raised); }
+textarea.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; min-height: 220px; }
+.route { border: 1px dashed var(--cc-stroke); border-radius: 10px; padding: 10px; margin-bottom: 8px; }
+details summary { font-weight: 600; }
+@media (min-width: 720px) { .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; } }

@@ -1,0 +1,239 @@
+package io.chaichai.tv
+
+import android.content.Intent
+import android.net.TrafficStats
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
+import android.system.Os
+import androidx.core.content.FileProvider
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import org.yaml.snakeyaml.DumperOptions
+import org.yaml.snakeyaml.LoaderOptions
+import org.yaml.snakeyaml.Yaml
+import org.yaml.snakeyaml.constructor.SafeConstructor
+import org.yaml.snakeyaml.representer.Representer
+
+/**
+ * Native bridges:
+ *  - io.chaichai.tv/system: per-app RX bytes (network speed), ABI, APK install.
+ *  - io.chaichai.tv/mihomo: app-scoped mihomo core lifecycle.
+ *
+ * mihomo is packaged by CI as lib/<abi>/libmihomo.so (Android 10+ W^X forbids exec
+ * from writable app storage) and its SHA-256 is pinned and checked before every run.
+ * Any user YAML is parsed with SafeConstructor and its inbound surface is replaced:
+ * one loopback-only, password-protected mixed port; no other ports/listeners; no TUN,
+ * eBPF, iptables, DNS listener or allow-lan; loopback controller with a random secret.
+ * This makes the proxy usable only by this app's own HTTP clients. No VpnService and
+ * no system proxy are ever touched.
+ */
+class MainActivity : FlutterActivity() {
+    private val worker = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var core: java.lang.Process? = null
+
+    private val pinnedCoreSha256 = mapOf(
+        "arm64" to "1369bebba2b7a6fe971fe6ece0cb5aa18c81e49c89dd8340f43e5e7583d3da36",
+        "arm" to "5047466f174206ef718a505f09652ca8f17c1f126c4a60639dc1208be990c58d",
+    )
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        MethodChannel(messenger, "io.chaichai.tv/system").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "rxBytes" -> result.success(TrafficStats.getUidRxBytes(Process.myUid()))
+                "abi" -> result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
+                "installApk" -> try {
+                    installApk(call.argument<String>("path") ?: error("path required"))
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.error("install", e.message, null)
+                }
+                else -> result.notImplemented()
+            }
+        }
+        MethodChannel(messenger, "io.chaichai.tv/mihomo").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "start" -> worker.execute { respond(result) { start(call) } }
+                "stop" -> worker.execute { respond(result) { stopCore(); mapOf("running" to false) } }
+                "validate" -> worker.execute { respond(result) { validate(call) } }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun installApk(path: String) {
+        val f = File(path)
+        require(f.isFile && f.canonicalPath.startsWith(cacheDir.canonicalPath)) { "安装包不存在" }
+        val uri = FileProvider.getUriForFile(this, "$packageName.update", f)
+        val i = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(i)
+    }
+
+    private fun respond(result: MethodChannel.Result, block: () -> Map<String, Any?>) {
+        try {
+            val v = block()
+            main.post { result.success(v) }
+        } catch (e: Exception) {
+            main.post { result.error("mihomo", e.message, null) }
+        }
+    }
+
+    private fun root(): File = File(filesDir, "mihomo").apply { mkdirs() }
+    private fun abi(): String = File(applicationInfo.nativeLibraryDir).name
+    private fun binary(): File = File(applicationInfo.nativeLibraryDir, "libmihomo.so")
+
+    private fun sha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { s ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = s.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun verifiedCore(): File {
+        val c = binary()
+        require(c.isFile) { "此 APK 未内置 mihomo 核心（ABI: ${abi()}）" }
+        val expected = pinnedCoreSha256[abi()] ?: error("不支持的 ABI：${abi()}")
+        require(sha256(c) == expected) { "mihomo 核心 SHA-256 不匹配，拒绝执行" }
+        return c
+    }
+
+    private data class RunResult(val exit: Int, val output: String)
+
+    private fun run(exe: File, args: List<String>, timeoutMs: Long = 30_000): RunResult {
+        val p = ProcessBuilder(listOf(exe.absolutePath) + args).directory(root()).redirectErrorStream(true).start()
+        val reader = Executors.newSingleThreadExecutor()
+        val out = reader.submit<String> {
+            p.inputStream.bufferedReader().use { s ->
+                val sb = StringBuilder()
+                val buf = CharArray(4096)
+                while (true) {
+                    val n = s.read(buf)
+                    if (n == -1) break
+                    val keep = minOf(n, 8000 - sb.length)
+                    if (keep > 0) sb.append(buf, 0, keep)
+                }
+                sb.toString()
+            }
+        }
+        try {
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (true) {
+                val exit = try { p.exitValue() } catch (_: IllegalThreadStateException) { null }
+                if (exit != null) return RunResult(exit, out.get(5, TimeUnit.SECONDS))
+                if (SystemClock.elapsedRealtime() >= deadline) return RunResult(-1, "mihomo 执行超时")
+                Thread.sleep(50)
+            }
+        } finally {
+            if (Build.VERSION.SDK_INT >= 26) p.destroyForcibly() else p.destroy()
+            reader.shutdownNow()
+        }
+    }
+
+    private fun freePort(): Int = ServerSocket().use { it.bind(InetSocketAddress("127.0.0.1", 0)); it.localPort }
+
+    /** Parses user YAML safely and rewrites every inbound field to the app-only boundary. */
+    @Suppress("UNCHECKED_CAST")
+    private fun enforce(yaml: String, mixedPort: Int, ctlPort: Int, secret: String, user: String, pass: String): String {
+        require(yaml.length <= 1024 * 1024) { "配置超过 1 MiB" }
+        val opts = LoaderOptions().apply {
+            isAllowDuplicateKeys = false
+            maxAliasesForCollections = 64
+            nestingDepthLimit = 50
+            codePointLimit = 1024 * 1024
+        }
+        val doc = try { Yaml(SafeConstructor(opts)).load<Any?>(yaml) } catch (_: Exception) { error("YAML 格式不正确、含重复键或超出解析限制") }
+        require(doc is Map<*, *> && doc.keys.all { it is String }) { "配置根节点必须为 YAML 映射" }
+        val m = LinkedHashMap(doc as Map<String, Any?>)
+        for (k in listOf("port", "socks-port", "redir-port", "tproxy-port", "external-controller-tls", "external-controller-unix",
+            "external-controller-pipe", "external-ui", "external-ui-url", "external-ui-name", "interface-name", "routing-mark")) m.remove(k)
+        m["mixed-port"] = mixedPort
+        m["bind-address"] = "127.0.0.1"
+        m["allow-lan"] = false
+        m["listeners"] = emptyList<Any>()
+        m["authentication"] = listOf("$user:$pass")
+        m["skip-auth-prefixes"] = emptyList<Any>()
+        m["lan-allowed-ips"] = listOf("127.0.0.1/32")
+        m["external-controller"] = "127.0.0.1:$ctlPort"
+        m["secret"] = secret
+        m["tun"] = mapOf("enable" to false)
+        m.remove("ebpf"); m.remove("iptables"); m.remove("tproxy"); m.remove("redir")
+        val dns = (m["dns"] as? Map<String, Any?>)?.let { LinkedHashMap(it) }
+        if (dns != null) { dns.remove("listen"); m["dns"] = dns }
+        val dump = DumperOptions().apply { defaultFlowStyle = DumperOptions.FlowStyle.BLOCK; isAllowUnicode = true; width = 4096 }
+        return Yaml(Representer(dump), dump).dump(m)
+    }
+
+    private fun validate(call: MethodCall): Map<String, Any?> {
+        val yaml = call.argument<String>("yaml") ?: error("yaml required")
+        val c = verifiedCore()
+        val f = File(root(), "candidate.yaml")
+        f.writeText(enforce(yaml, freePort(), freePort(), "validate", "u", "p"))
+        val r = run(c, listOf("-d", root().absolutePath, "-t", "-f", f.absolutePath), 60_000)
+        f.delete()
+        return mapOf("ok" to (r.exit == 0), "output" to r.output.take(8000))
+    }
+
+    @Synchronized
+    private fun stopCore() {
+        core?.let { if (Build.VERSION.SDK_INT >= 26) it.destroyForcibly() else it.destroy() }
+        core = null
+    }
+
+    @Synchronized
+    private fun start(call: MethodCall): Map<String, Any?> {
+        val yaml = call.argument<String>("yaml") ?: error("yaml required")
+        val secret = call.argument<String>("secret") ?: error("secret required")
+        val user = call.argument<String>("proxyUser") ?: error("proxyUser required")
+        val pass = call.argument<String>("proxyPass") ?: error("proxyPass required")
+        val c = verifiedCore()
+        stopCore()
+        val version = run(c, listOf("-v"), 10_000).output.trim().lineSequence().firstOrNull()
+        val mixed = freePort()
+        val ctl = freePort()
+        val cfg = File(root(), "config.yaml")
+        val tmp = File(root(), "config.tmp")
+        tmp.writeText(enforce(yaml, mixed, ctl, secret, user, pass))
+        val check = run(c, listOf("-d", root().absolutePath, "-t", "-f", tmp.absolutePath), 60_000)
+        if (check.exit != 0) { tmp.delete(); return mapOf("running" to false, "output" to check.output.take(8000), "version" to version) }
+        Os.rename(tmp.absolutePath, cfg.absolutePath)
+        val log = File(root(), "core.log")
+        val p = ProcessBuilder(listOf(c.absolutePath, "-d", root().absolutePath, "-f", cfg.absolutePath))
+            .directory(root()).redirectErrorStream(true).redirectOutput(log).start()
+        core = p
+        Thread.sleep(400)
+        val alive = try { p.exitValue(); false } catch (_: IllegalThreadStateException) { true }
+        if (!alive) {
+            core = null
+            return mapOf("running" to false, "output" to log.readText().takeLast(4000), "version" to version)
+        }
+        return mapOf("running" to true, "mixedPort" to mixed, "controllerPort" to ctl, "version" to version, "abi" to abi())
+    }
+
+    override fun onDestroy() {
+        stopCore()
+        worker.shutdown()
+        super.onDestroy()
+    }
+}

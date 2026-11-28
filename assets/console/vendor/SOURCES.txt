@@ -1,0 +1,2 @@
+htm@3.1.1 (preact/standalone.module.js) Apache-2.0  https://registry.npmjs.org/htm/-/htm-3.1.1.tgz
+@picocss/pico@2.1.1 (css/pico.min.css) MIT  https://registry.npmjs.org/@picocss/pico/-/pico-2.1.1.tgz

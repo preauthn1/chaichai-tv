@@ -1,0 +1,302 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() => runApp(const ChaiChaiApp());
+
+class ServerConfig {
+  const ServerConfig({
+    required this.id,
+    required this.alias,
+    required this.protocol,
+    required this.host,
+    required this.port,
+    this.path = '',
+    this.username = '',
+    this.password = '',
+    this.userId,
+    this.accessToken,
+    this.deviceId,
+    this.trustAllCerts = false,
+  });
+
+  final String id, alias, protocol, host, path, username, password;
+  final int port;
+  final String? userId, accessToken, deviceId;
+  final bool trustAllCerts;
+
+  String get baseUrl {
+    final cleanPath = path.trim().replaceAll(RegExp(r'^/+|/+$'), '');
+    return '$protocol://$host:$port/${cleanPath.isEmpty ? '' : '$cleanPath/'}';
+  }
+
+  ServerConfig copyWith({String? userId, String? accessToken, String? deviceId}) =>
+      ServerConfig(
+        id: id,
+        alias: alias,
+        protocol: protocol,
+        host: host,
+        port: port,
+        path: path,
+        username: username,
+        password: password,
+        userId: userId ?? this.userId,
+        accessToken: accessToken ?? this.accessToken,
+        deviceId: deviceId ?? this.deviceId,
+        trustAllCerts: trustAllCerts,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'alias': alias,
+        'protocol': protocol,
+        'host': host,
+        'port': port,
+        'path': path,
+        'username': username,
+        'password': password,
+        'userId': userId,
+        'accessToken': accessToken,
+        'deviceId': deviceId,
+        'trustAllCerts': trustAllCerts,
+      };
+
+  factory ServerConfig.fromJson(Map<String, dynamic> j) => ServerConfig(
+        id: j['id'] as String? ?? UniqueKey().toString(),
+        alias: j['alias'] as String? ?? 'Emby 服务器',
+        protocol: j['protocol'] as String? ?? 'http',
+        host: j['host'] as String? ?? '127.0.0.1',
+        port: (j['port'] as num?)?.toInt() ?? 8096,
+        path: j['path'] as String? ?? '',
+        username: j['username'] as String? ?? '',
+        password: j['password'] as String? ?? '',
+        userId: j['userId'] as String?,
+        accessToken: j['accessToken'] as String?,
+        deviceId: j['deviceId'] as String?,
+        trustAllCerts: j['trustAllCerts'] as bool? ?? false,
+      );
+}
+
+class EmbyClient {
+  EmbyClient(this.server);
+  ServerConfig server;
+
+  Map<String, String> get _headers => {
+        'Accept': 'application/json',
+        'X-Emby-Authorization':
+            'MediaBrowser Client="ChaiChaiEmbyTV", Device="Android TV", DeviceId="${server.deviceId ?? 'chaichai-flutter'}", Version="0.1.0"${server.accessToken == null ? '' : ', Token="${server.accessToken}"'}',
+      };
+
+  Uri _uri(String route, [Map<String, String>? query]) =>
+      Uri.parse('${server.baseUrl}$route').replace(queryParameters: query);
+
+  Future<Map<String, dynamic>> publicInfo() async {
+    final r = await http.get(_uri('System/Info/Public'), headers: _headers);
+    _check(r);
+    return jsonDecode(r.body) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> authenticate() async {
+    final r = await http.post(
+      _uri('Users/AuthenticateByName'),
+      headers: {..._headers, 'Content-Type': 'application/json'},
+      body: jsonEncode({'Username': server.username, 'Pw': server.password}),
+    );
+    _check(r);
+    return jsonDecode(r.body) as Map<String, dynamic>;
+  }
+
+  Future<List<dynamic>> libraries() async {
+    final id = server.userId;
+    if (id == null) return const [];
+    final r = await http.get(_uri('Users/$id/Views', {'Fields': 'PrimaryImageAspectRatio'}), headers: _headers);
+    _check(r);
+    return (jsonDecode(r.body)['Items'] as List<dynamic>? ?? const []);
+  }
+
+  Future<List<dynamic>> latest({String? parentId}) async {
+    final id = server.userId;
+    if (id == null) return const [];
+    final r = await http.get(_uri('Users/$id/Items/Latest', {
+      'Limit': '20',
+      'Fields': 'PrimaryImageAspectRatio,BasicSyncInfo,ProductionYear,PremiereDate,CommunityRating',
+      if (parentId != null) 'ParentId': parentId,
+    }), headers: _headers);
+    _check(r);
+    return jsonDecode(r.body) as List<dynamic>;
+  }
+
+  String imageUrl(String itemId, {String type = 'Primary', int width = 420}) =>
+      '${server.baseUrl}Items/$itemId/Images/$type?maxWidth=$width&${server.accessToken == null ? '' : 'api_key=${server.accessToken}'}';
+
+  static void _check(http.Response r) {
+    if (r.statusCode < 200 || r.statusCode >= 300) {
+      throw Exception('Emby HTTP ${r.statusCode}: ${r.body}');
+    }
+  }
+}
+
+class ChaiChaiApp extends StatelessWidget {
+  const ChaiChaiApp({super.key});
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        debugShowCheckedModeBanner: false,
+        title: 'ChaiChai Emby TV',
+        theme: ThemeData(
+          brightness: Brightness.dark,
+          scaffoldBackgroundColor: const Color(0xff0b0d12),
+          colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xff7c6cff), brightness: Brightness.dark),
+          fontFamily: 'sans',
+          focusColor: const Color(0xffa99fff),
+          cardTheme: const CardThemeData(color: Color(0xff151923), margin: EdgeInsets.zero),
+        ),
+        home: const HomePage(),
+      );
+}
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  static const _storageKey = 'chaichai_servers_v1';
+  final _focusNode = FocusNode();
+  List<ServerConfig> servers = [];
+  int selected = 0;
+  List<dynamic> libraries = [];
+  List<dynamic> latest = [];
+  bool loading = false;
+  String? error;
+
+  ServerConfig? get server => servers.isEmpty ? null : servers[selected.clamp(0, servers.length - 1)];
+
+  @override
+  void initState() { super.initState(); _load(); }
+  @override
+  void dispose() { _focusNode.dispose(); super.dispose(); }
+
+  Future<void> _load() async {
+    final p = await SharedPreferences.getInstance();
+    final raw = p.getString(_storageKey);
+    if (raw != null) servers = (jsonDecode(raw) as List).map((e) => ServerConfig.fromJson(e)).toList();
+    if (mounted) { setState(() {}); if (servers.isNotEmpty) _refresh(); }
+  }
+
+  Future<void> _save() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_storageKey, jsonEncode(servers.map((e) => e.toJson()).toList()));
+  }
+
+  Future<void> _refresh() async {
+    final s = server; if (s == null) return;
+    setState(() { loading = true; error = null; });
+    try {
+      final c = EmbyClient(s);
+      libraries = await c.libraries();
+      latest = await c.latest();
+    } catch (e) { error = e.toString(); }
+    if (mounted) setState(() => loading = false);
+  }
+
+  Future<void> _addServer() async {
+    final result = await showDialog<ServerConfig>(context: context, builder: (_) => const ServerDialog());
+    if (result == null) return;
+    servers = [...servers, result]; selected = servers.length - 1; await _save(); setState(() {}); _refresh();
+  }
+
+  Future<void> _login() async {
+    final s = server; if (s == null) return;
+    setState(() { loading = true; error = null; });
+    try {
+      final body = await EmbyClient(s).authenticate();
+      final user = body['User'] as Map<String, dynamic>?;
+      servers[selected] = s.copyWith(userId: user?['Id'] as String?, accessToken: body['AccessToken'] as String?);
+      await _save(); await _refresh();
+    } catch (e) { if (mounted) setState(() => error = e.toString()); }
+    if (mounted) setState(() => loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) => Shortcuts(
+        shortcuts: const {SingleActivator(LogicalKeyboardKey.select): ActivateIntent()},
+        child: Actions(
+          actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) { _refresh(); return null; })},
+          child: Focus(
+            autofocus: true,
+            focusNode: _focusNode,
+            child: Scaffold(
+              body: SafeArea(child: Row(children: [
+                _sidebar(), Expanded(child: _content()),
+              ])),
+            ),
+          ),
+        ),
+      );
+
+  Widget _sidebar() => Container(
+        width: 285,
+        padding: const EdgeInsets.all(24),
+        decoration: const BoxDecoration(color: Color(0xff10131b), border: Border(right: BorderSide(color: Color(0xff262b38)))),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('CHAI CHAI', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800, letterSpacing: 1.5)),
+          const Text('Emby TV', style: TextStyle(color: Color(0xff9da3b5))),
+          const SizedBox(height: 42),
+          const Text('服务器', style: TextStyle(color: Color(0xff8f96aa), fontSize: 13)),
+          const SizedBox(height: 10),
+          Expanded(child: ListView(children: [for (var i = 0; i < servers.length; i++) _serverTile(i)])),
+          FilledButton.icon(onPressed: _addServer, icon: const Icon(Icons.add), label: const Text('添加服务器')),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(onPressed: server == null ? null : _login, icon: const Icon(Icons.login), label: const Text('登录/刷新')),
+        ]),
+      );
+
+  Widget _serverTile(int i) => Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: FocusableActionDetector(
+          mouseCursor: SystemMouseCursors.click,
+          child: ListTile(
+            autofocus: i == 0,
+            selected: selected == i,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            leading: CircleAvatar(backgroundColor: i == selected ? const Color(0xff7c6cff) : const Color(0xff2a3040), child: const Icon(Icons.tv, size: 18)),
+            title: Text(servers[i].alias, maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text('${servers[i].host}:${servers[i].port}', maxLines: 1, overflow: TextOverflow.ellipsis),
+            onTap: () { setState(() => selected = i); _refresh(); },
+          ),
+        ),
+      );
+
+  Widget _content() => Padding(
+        padding: const EdgeInsets.fromLTRB(36, 28, 36, 22),
+        child: server == null ? _empty() : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [Expanded(child: Text('媒体库', style: Theme.of(context).textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w700))), IconButton(onPressed: _refresh, icon: const Icon(Icons.refresh))]),
+          Text(server!.alias, style: const TextStyle(color: Color(0xff949bad))),
+          if (error != null) Padding(padding: const EdgeInsets.only(top: 18), child: Text(error!, style: const TextStyle(color: Colors.orangeAccent))),
+          const SizedBox(height: 28),
+          if (loading) const LinearProgressIndicator(),
+          if (!loading && libraries.isEmpty) const Text('暂无媒体库。请先登录并确认 Emby 地址。', style: TextStyle(color: Color(0xffaab0c0))),
+          Wrap(spacing: 14, runSpacing: 14, children: [for (final lib in libraries) _libraryCard(lib as Map<String, dynamic>)]),
+          const SizedBox(height: 30),
+          if (latest.isNotEmpty) Text('最近添加', style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 12),
+          Expanded(child: GridView.extent(maxCrossAxisExtent: 210, childAspectRatio: .72, crossAxisSpacing: 16, mainAxisSpacing: 16, children: [for (final item in latest) _mediaCard(item as Map<String, dynamic>)])),
+        ]),
+      );
+
+  Widget _empty() => Center(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [const Icon(Icons.live_tv, size: 76, color: Color(0xff7c6cff)), const SizedBox(height: 22), const Text('连接你的 Emby 服务器', style: TextStyle(fontSize: 27, fontWeight: FontWeight.w700)), const SizedBox(height: 10), const Text('为 Android TV 遥控器优化的客厅媒体界面', style: TextStyle(color: Color(0xffaab0c0))), const SizedBox(height: 28), FilledButton.icon(onPressed: _addServer, icon: const Icon(Icons.add), label: const Text('添加第一台服务器'))]));
+
+  Widget _libraryCard(Map<String, dynamic> lib) => SizedBox(width: 220, child: Card(child: InkWell(onTap: () async { final s = server; if (s == null) return; setState(() => loading = true); try { latest = await EmbyClient(s).latest(parentId: lib['Id'] as String?); } catch (_) {} setState(() => loading = false); }, child: Padding(padding: const EdgeInsets.all(20), child: Row(children: [const Icon(Icons.folder_special, color: Color(0xffa99fff)), const SizedBox(width: 12), Expanded(child: Text(lib['Name'] as String? ?? '媒体库', maxLines: 1, overflow: TextOverflow.ellipsis))])))));
+
+  Widget _mediaCard(Map<String, dynamic> item) { final id = item['Id'] as String?; return Card(clipBehavior: Clip.antiAlias, child: InkWell(onTap: () {}, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Expanded(child: id == null || server == null ? const ColoredBox(color: Color(0xff222736), child: Icon(Icons.movie, size: 48)) : Image.network(EmbyClient(server!).imageUrl(id), fit: BoxFit.cover, width: double.infinity, errorBuilder: (_, __, ___) => const ColoredBox(color: Color(0xff222736), child: Icon(Icons.movie, size: 48)))), Padding(padding: const EdgeInsets.all(12), child: Text(item['Name'] as String? ?? '未命名', maxLines: 2, overflow: TextOverflow.ellipsis))]))); }
+}
+
+class ServerDialog extends StatefulWidget { const ServerDialog({super.key}); @override State<ServerDialog> createState() => _ServerDialogState(); }
+class _ServerDialogState extends State<ServerDialog> {
+  final alias = TextEditingController(text: '我的 Emby'); final host = TextEditingController(text: '192.168.1.1'); final port = TextEditingController(text: '8096'); final user = TextEditingController(); final pass = TextEditingController(); bool https = false;
+  @override Widget build(BuildContext context) => AlertDialog(title: const Text('添加 Emby 服务器'), content: SizedBox(width: 440, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [TextField(controller: alias, decoration: const InputDecoration(labelText: '名称')), TextField(controller: host, decoration: const InputDecoration(labelText: '地址')), TextField(controller: port, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '端口')), TextField(controller: user, decoration: const InputDecoration(labelText: '用户名')), TextField(controller: pass, obscureText: true, decoration: const InputDecoration(labelText: '密码')), SwitchListTile(value: https, onChanged: (v) => setState(() => https = v), title: const Text('HTTPS'))])), actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, ServerConfig(id: DateTime.now().microsecondsSinceEpoch.toString(), alias: alias.text, protocol: https ? 'https' : 'http', host: host.text, port: int.tryParse(port.text) ?? 8096, username: user.text, password: pass.text)), child: const Text('保存'))]);
+  @override void dispose() { alias.dispose(); host.dispose(); port.dispose(); user.dispose(); pass.dispose(); super.dispose(); }
+}

@@ -1,0 +1,109 @@
+name: Android TV APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: chaichai-tv-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  analyze-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test --no-pub
+      - run: node --check assets/console/app.js
+
+  apk:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    needs: analyze-test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Restore fixed signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            test -n "${!v}" || { echo "missing secret $v" >&2; exit 1; }
+          done
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/release-keystore.jks
+          chmod 600 android/release-keystore.jks
+          {
+            printf 'storeFile=../release-keystore.jks\n'
+            printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+          } > android/key.properties
+          chmod 600 android/key.properties
+      - run: flutter pub get
+      - name: Stage pinned mihomo v1.19.34 cores
+        run: bash tool/fetch_mihomo.sh android/app/src/main/jniLibs
+      - name: Build signed per-ABI APKs
+        run: |
+          VERSION_NAME=$(grep '^version:' pubspec.yaml | sed -E 's/version: *([^+]+).*/\1/')
+          flutter build apk --release --split-per-abi --target-platform android-arm64,android-arm \
+            --build-name="$VERSION_NAME" --build-number="${GITHUB_RUN_NUMBER}"
+      - name: Verify signature, bundled core, manifest; write provenance
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_CERT_SHA256" || { echo 'repo variable ANDROID_CERT_SHA256 is not set' >&2; exit 1; }
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1)
+          mkdir -p build/delivery build/provenance
+          for pair in arm64-v8a:1369bebba2b7a6fe971fe6ece0cb5aa18c81e49c89dd8340f43e5e7583d3da36 armeabi-v7a:5047466f174206ef718a505f09652ca8f17c1f126c4a60639dc1208be990c58d; do
+            abi=${pair%%:*}; sha=${pair#*:}
+            APK=build/app/outputs/flutter-apk/app-$abi-release.apk
+            test -s "$APK"
+            INFO=$("$APKSIGNER" verify --verbose --print-certs "$APK")
+            CERT=$(printf '%s\n' "$INFO" | awk -F 'certificate SHA-256 digest: ' 'NF == 2 { print tolower($2) }' | head -n1)
+            test "$CERT" = "$(echo "$EXPECTED_CERT_SHA256" | tr 'A-F' 'a-f' | tr -d ': ')" || { echo "unexpected signing cert $CERT" >&2; exit 1; }
+            unzip -p "$APK" "lib/$abi/libmihomo.so" | sha256sum | grep -q "^$sha "
+            "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" | grep -qE 'LEANBACK_LAUNCHER'
+            "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" | grep -qE 'extractNativeLibs.*0xffffffff'
+            cp "$APK" "build/delivery/ChaiChaiTV-${abi}-${GITHUB_SHA::10}.apk"
+          done
+          printf 'commit=%s\nrun=%s\nref=%s\ncert_sha256=%s\nmihomo=v1.19.34\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_REF" "$EXPECTED_CERT_SHA256" > build/provenance/BUILD_INFO.txt
+          (cd build/delivery && sha256sum *.apk) > build/provenance/SHA256SUMS
+          ls -l build/delivery
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chaichai-tv-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            build/delivery/*.apk
+            build/provenance/BUILD_INFO.txt
+            build/provenance/SHA256SUMS
+      - name: Publish release for tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            build/delivery/*.apk
+            build/provenance/SHA256SUMS
