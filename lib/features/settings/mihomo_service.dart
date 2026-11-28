@@ -116,6 +116,9 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
         ..writeln('    type: http')
         ..writeln('    url: ${jsonEncode(subscription)}')
         ..writeln('    interval: 86400')
+        // Pull the subscription directly: through its own (still empty) group it would fail.
+        ..writeln('    proxy: DIRECT')
+        ..writeln('    header: {User-Agent: ["clash.meta/$mihomoVersion"]}')
         ..writeln('    path: ./providers/sub.yaml')
         ..writeln('    health-check: {enable: true, url: "https://www.gstatic.com/generate_204", interval: 600}')
         ..writeln('proxy-groups:')
@@ -156,6 +159,16 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
           } catch (_) {
             await Future<void>.delayed(const Duration(milliseconds: 200));
           }
+        }
+        // http providers load in the background; give the first pull a moment so the
+        // node list is populated when the page re-reads.
+        for (var i = 0; i < 20; i++) {
+          try {
+            final pv = await _ctl('GET', '/providers/proxies') as Map;
+            final ok = ((pv['providers'] as Map?) ?? const {}).values.whereType<Map>().where((m) => m['vehicleType'] != 'Compatible').every((m) => ((m['proxies'] as List?) ?? const []).isNotEmpty);
+            if (ok) break;
+          } catch (_) {}
+          await Future<void>.delayed(const Duration(milliseconds: 500));
         }
       }
     } on PlatformException catch (e) {
@@ -231,34 +244,66 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     }
   }
 
-  /// Groups and nodes for TV / phone UI.
+  /// Groups, nodes and subscription status for TV / phone UI.
   Future<Map<String, dynamic>> proxies() async {
     final v = await _ctl('GET', '/proxies') as Map;
     final all = ((v['proxies'] as Map?) ?? const {}).cast<String, dynamic>();
+    const builtin = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE', 'GLOBAL'};
+    int? delayOf(String n) {
+      final h = (all[n] as Map?)?['history'] as List?;
+      return h == null || h.isEmpty ? null : ((h.last as Map)['delay'] as num?)?.toInt();
+    }
+
     final groups = <Map<String, dynamic>>[];
     for (final e in all.entries) {
       final p = (e.value as Map).cast<String, dynamic>();
       final type = '${p['type']}';
       if (!['Selector', 'URLTest', 'Fallback', 'LoadBalance'].contains(type) || e.key == 'GLOBAL') continue;
+      final members = [for (final n in (p['all'] as List? ?? const [])) '$n'];
       groups.add({
         'name': e.key,
         'type': type,
-        'now': p['now'],
+        'now': p['now'] == 'COMPATIBLE' ? null : p['now'],
         'selectable': type == 'Selector',
+        // COMPATIBLE is mihomo's placeholder for a group that has no usable member.
+        'empty': members.every((n) => n == 'COMPATIBLE'),
         'all': [
-          for (final n in (p['all'] as List? ?? const []))
-            {
-              'name': n,
-              'type': (all['$n'] as Map?)?['type'],
-              'delay': () {
-                final h = (all['$n'] as Map?)?['history'] as List?;
-                return h == null || h.isEmpty ? null : (h.last as Map)['delay'];
-              }(),
-            },
+          for (final n in members)
+            if (n != 'COMPATIBLE') {'name': n, 'type': (all[n] as Map?)?['type'], 'delay': delayOf(n)},
         ],
       });
     }
-    return {'groups': groups, ...describe()};
+    // Plain nodes (not groups, not builtins), so the user always sees what was loaded.
+    final nodes = [
+      for (final e in all.entries)
+        if (!builtin.contains(e.key) && !['Selector', 'URLTest', 'Fallback', 'LoadBalance'].contains('${(e.value as Map)['type']}'))
+          {'name': e.key, 'type': (e.value as Map)['type'], 'delay': delayOf(e.key)},
+    ];
+    final providers = <Map<String, dynamic>>[];
+    try {
+      final pv = await _ctl('GET', '/providers/proxies') as Map;
+      for (final e in ((pv['providers'] as Map?) ?? const {}).entries) {
+        final m = (e.value as Map).cast<String, dynamic>();
+        if (m['vehicleType'] == 'Compatible') continue;
+        providers.add({'name': e.key, 'vehicle': m['vehicleType'], 'count': (m['proxies'] as List?)?.length ?? 0, 'updatedAt': m['updatedAt']});
+      }
+    } catch (_) {}
+    String? hint;
+    if (nodes.isEmpty) {
+      final log = await logTail();
+      final err = RegExp(r'msg="(\[Provider\][^"]*)"').allMatches(log).map((m) => m.group(1)!).lastOrNull;
+      hint = err == null ? '订阅里还没有可用节点，正在拉取或订阅为空' : '订阅拉取失败：${err.replaceAll(r'\"', '"')}';
+    }
+    return {'groups': groups, 'nodes': nodes, 'providers': providers, 'hint': hint, ...describe()};
+  }
+
+  Future<String> logTail() async {
+    try {
+      final r = await _channel.invokeMapMethod<String, dynamic>('log');
+      return '${r?['log'] ?? ''}';
+    } catch (_) {
+      return '';
+    }
   }
 
   Future<void> select(String group, String name) async {

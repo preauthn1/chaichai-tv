@@ -252,8 +252,16 @@ function NodesTab({ state, reload }) {
   const [groups, setGroups] = useState(null);
   const [delays, setDelays] = useState({});
   const [busy, run] = useAction();
-  const load = useCallback(async () => { if (!m.running) { setGroups(null); return; } try { setGroups((await api('/api/mihomo/proxies')).groups); } catch (e) { pushToast(e.message, 'bad'); } }, [m.running]);
+  const [info, setInfo] = useState({ nodes: [], providers: [], hint: null });
+  const load = useCallback(async () => {
+    if (!m.running) { setGroups(null); return; }
+    try { const r = await api('/api/mihomo/proxies'); setGroups(r.groups); setInfo({ nodes: r.nodes || [], providers: r.providers || [], hint: r.hint }); }
+    catch (e) { pushToast(e.message, 'bad'); }
+  }, [m.running]);
   useEffect(() => { load(); }, [load]);
+  // The subscription is fetched in the background after start; poll until nodes appear.
+  useEffect(() => { if (!m.running || info.nodes.length) return; const id = setTimeout(load, 3000); return () => clearTimeout(id); }, [m.running, info, load]);
+  const main = groups && (groups.find(g => g.selectable && g.all.some(n => info.nodes.some(x => x.name === n.name))) || groups.find(g => g.selectable));
   const test = g => run('d' + g, async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(g)}/delay`); setDelays({ ...delays, ...(r.delays || {}) }); });
   return html`<article><header class="row"><h3 class="grow">应用内代理</h3>${m.running ? html`<span class="chip ok">运行中</span>` : html`<span class="chip">未运行</span>`}</header>
     <p class="muted">节点只用于本应用自己的请求（媒体服务器、弹幕、字幕、Trakt 等）。不开启 VPN，不修改系统代理，不监听局域网。</p>
@@ -274,12 +282,19 @@ function NodesTab({ state, reload }) {
     <div class="row"><input class="grow" type="url" placeholder="https://.../clash 订阅地址" value=${sub} onInput=${e => setSub(e.target.value)} autocapitalize="off" />
       <button disabled=${!/^https?:\/\/./.test(sub)} aria-busy=${busy === 'sub'} onClick=${() => run('sub', async () => { await api('/api/mihomo/subscription', { method: 'POST', body: { url: sub } }); setSub(''); await reload(); }, '已保存订阅')}>保存</button></div>
   </article>
-  ${groups ? groups.map(g => html`<article><header class="row"><h3 class="grow">${g.name}<br/><small class="muted">${g.selectable ? '当前' : '自动选择'}：${g.now || '无'}</small></h3>
-      <button class="small secondary outline" aria-busy=${busy === 'd' + g.name} onClick=${() => test(g.name)}>测速</button></header>
-    <div class="nodes">${g.all.map(n => html`<span class="node ${n.name === g.now ? 'now' : ''}" role=${g.selectable ? 'button' : undefined}
-        onClick=${() => g.selectable && run('s', async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(g.name)}`, { method: 'PUT', body: { name: n.name } }); setGroups(r.groups); }, '已切换到 ' + n.name)}>
-      ${n.name} ${delays[n.name] ?? n.delay ? html`<small class=${(delays[n.name] ?? n.delay) < 300 ? 'ok' : 'warn'}>${delays[n.name] ?? n.delay}ms</small>` : ''}</span>`)}</div>
-  </article>`) : null}
+  ${groups ? html`<article><header class="row"><h3 class="grow">节点 · ${info.nodes.length}${main ? html`<br/><small class="muted">选择后用于「${main.name}」，当前：${main.now || '无'}</small>` : ''}</h3>
+      ${main ? html`<button class="small secondary outline" aria-busy=${busy === 'd' + main.name} onClick=${() => test(main.name)}>测速</button>` : null}</header>
+    ${info.providers.length ? html`<p class="muted">${info.providers.map(p => `${p.name}：${p.count} 个节点`).join('　')}</p>` : null}
+    ${info.nodes.length === 0
+      ? html`<p class="warn" aria-busy="true">${info.hint || '正在加载节点…'}</p>`
+      : html`<div class="nodes">${info.nodes.map(n => { const d = delays[n.name] ?? n.delay; return html`<span class="node ${main && main.now === n.name ? 'now' : ''}" role="button" tabindex="0"
+          onClick=${() => main && run('s', async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(main.name)}`, { method: 'PUT', body: { name: n.name } }); setGroups(r.groups); }, '已切换到 ' + n.name)}>
+          ${n.name}${d ? html` <small class=${d < 300 ? 'ok' : 'warn'}>${d}ms</small>` : ''}</span>`; })}</div>`}
+  </article>
+  <article><header><h3>策略组</h3></header><div class="list">${groups.map(g => html`<div><div class="meta"><strong>${g.name}</strong>
+      <span class="muted">${g.selectable ? '手动' : '自动'} · ${g.empty ? '暂无节点' : (g.now || '无')}</span></div>
+      ${g.selectable && !g.empty ? html`<select class="small" style="width:auto" aria-label=${g.name} value=${g.now || ''} onChange=${e => run('s', async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(g.name)}`, { method: 'PUT', body: { name: e.target.value } }); setGroups(r.groups); }, '已切换')}>
+        ${g.all.map(n => html`<option value=${n.name}>${n.name}</option>`)}</select>` : null}</div>`)}</div></article>` : null}
   <article><header><h3>自定义配置（高级）</h3></header>
     <p class="muted">粘贴完整 YAML。电视会强制改写入站设置：只保留带密码的本机监听，删除其他端口、监听器、TUN、DNS 监听和局域网访问，并先用 mihomo -t 校验。</p>
     <textarea class="code" placeholder="proxies: ..." value=${yaml} onInput=${e => setYaml(e.target.value)}></textarea>

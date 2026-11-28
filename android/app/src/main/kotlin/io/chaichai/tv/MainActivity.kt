@@ -1,6 +1,7 @@
 package io.chaichai.tv
 
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.TrafficStats
 import android.os.Build
 import android.os.Handler
@@ -69,9 +70,27 @@ class MainActivity : FlutterActivity() {
                 "start" -> worker.execute { respond(result) { start(call) } }
                 "stop" -> worker.execute { respond(result) { stopCore(); mapOf("running" to false) } }
                 "validate" -> worker.execute { respond(result) { validate(call) } }
+                "log" -> worker.execute { respond(result) { mapOf("log" to coreLogTail()) } }
                 else -> result.notImplemented()
             }
         }
+    }
+
+    private fun coreLogTail(): String {
+        val f = File(root(), "core.log")
+        if (!f.isFile) return ""
+        val t = f.readText()
+        return t.takeLast(6000)
+    }
+
+    /** DNS servers of the active network. Android has no /etc/resolv.conf, so mihomo cannot
+     *  use the system resolver; without these it fails to resolve subscription and node hosts. */
+    private fun systemDns(): List<String> = try {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val lp = cm?.getLinkProperties(cm.activeNetwork)
+        lp?.dnsServers?.mapNotNull { it.hostAddress }?.filter { !it.contains('%') && !it.startsWith("fe80") } ?: emptyList()
+    } catch (_: Exception) {
+        emptyList()
     }
 
     private fun installApk(path: String) {
@@ -179,8 +198,18 @@ class MainActivity : FlutterActivity() {
         m["secret"] = secret
         m["tun"] = mapOf("enable" to false)
         m.remove("ebpf"); m.remove("iptables"); m.remove("tproxy"); m.remove("redir")
-        val dns = (m["dns"] as? Map<String, Any?>)?.let { LinkedHashMap(it) }
-        if (dns != null) { dns.remove("listen"); m["dns"] = dns }
+        // DNS: never a listener; always enabled with explicit IP nameservers, because the core
+        // runs without /etc/resolv.conf on Android (system resolver unusable).
+        val dns = (m["dns"] as? Map<String, Any?>)?.let { LinkedHashMap(it) } ?: LinkedHashMap()
+        dns.remove("listen")
+        dns["enable"] = true
+        val ips = (systemDns() + listOf("223.5.5.5", "119.29.29.29", "1.1.1.1")).distinct()
+        fun hasList(k: String) = (dns[k] as? List<*>)?.isNotEmpty() == true
+        if (!hasList("default-nameserver")) dns["default-nameserver"] = ips
+        if (!hasList("nameserver")) dns["nameserver"] = ips
+        if (!hasList("proxy-server-nameserver")) dns["proxy-server-nameserver"] = ips
+        if (dns["ipv6"] == null) dns["ipv6"] = false
+        m["dns"] = dns
         val dump = DumperOptions().apply { defaultFlowStyle = DumperOptions.FlowStyle.BLOCK; isAllowUnicode = true; width = 4096 }
         return Yaml(Representer(dump), dump).dump(m)
     }
