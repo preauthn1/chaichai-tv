@@ -16,11 +16,14 @@ class Media3Engine {
   final AppState app;
   static bool get supported => Platform.isAndroid;
 
-  static m3.FtvMedia3PlayerController? _ctl;
+  final _closed = Completer<void>();
+  void cancel() {
+    if (!_closed.isCompleted) _closed.complete();
+  }
 
   Future<void> play(EmbyClient c, MediaItem item, {int startTicks = 0, String? sourceId}) async {
     final s = app.settings;
-    final ctl = _ctl ??= m3.FtvMedia3PlayerController();
+    final ctl = m3.FtvMedia3PlayerController();
     ctl.setConfig(
       playerSettings: m3.PlayerSettings(
         isAfrEnabled: s.s('decoder.frameRateMatch') != 'off',
@@ -38,6 +41,16 @@ class Media3Engine {
         if (eps.any((e) => e.id == item.id)) items = eps;
       } catch (_) {}
     }
+    if (_closed.isCompleted) return;
+    final sessions = <String, Map<String, dynamic>>{};
+    final live = <String, String>{};
+    Future<void> finish(String id) async {
+      final body = sessions.remove(id);
+      final stream = live.remove(id);
+      if (body != null) await c.reportStopped(body).catchError((_) {});
+      if (stream != null) await c.closeLiveStream(stream).catchError((_) {});
+    }
+
     final start = items.indexWhere((e) => e.id == item.id).clamp(0, items.length - 1);
     final playlist = <m3.PlaylistMediaItem>[];
     for (var i = 0; i < items.length; i++) {
@@ -51,23 +64,29 @@ class Media3Engine {
           description: it.overview,
           coverImg: c.poster(it),
           startPosition: i == start ? startTicks ~/ 10000000 : (it.userData?.playbackPositionTicks ?? 0) ~/ 10000000,
-          headers: c.mediaHeaders,
+          headers: {'User-Agent': c.userAgent},
           userAgent: c.userAgent,
           getDirectLink: ({required item, onProgress, required requestId}) async {
+            await finish(item.id);
             final full = await c.item(item.id);
-            final src = pickVersion(full.mediaSources, s, app.memory, sid, group, preferId: item.id == items[start].id ? sourceId : null);
+            final src = full.mediaSources.isEmpty ? MediaSource({}) : pickVersion(full.mediaSources, s, app.memory, sid, group, preferId: item.id == items[start].id ? sourceId : null);
             final a = pickAudio(src, s, app.memory, sid, group);
             final sub = pickSubtitle(src, s, app.memory, sid, group, a);
             final plan = await resolvePlayback(c, full, s, source: src, audio: a, subtitle: sub, startTicks: (item.startPosition ?? 0) * 10000000);
-            await c
-                .reportStart({
-                  'ItemId': full.id,
-                  'MediaSourceId': src.id,
-                  'PlaySessionId': plan.playSessionId,
-                  'PositionTicks': 0,
-                  'PlayMethod': plan.method == 'Transcode' ? 'Transcode' : 'DirectPlay',
-                })
-                .catchError((_) {});
+            final body = <String, dynamic>{
+              'ItemId': full.id,
+              'MediaSourceId': plan.source.id,
+              'PlaySessionId': plan.playSessionId,
+              'PositionTicks': (item.startPosition ?? 0) * 10000000,
+              'PlayMethod': plan.method == 'Strm' ? 'DirectPlay' : plan.method,
+            };
+            sessions[item.id] = body;
+            if (plan.source.liveStreamId case final String stream) live[item.id] = stream;
+            if (_closed.isCompleted) {
+              await finish(item.id);
+              throw StateError('播放已结束');
+            }
+            await c.reportStart(body).catchError((_) {});
             return m3.PlaylistMediaItem(
               id: item.id,
               url: plan.url,
@@ -82,14 +101,29 @@ class Media3Engine {
             );
           },
           saveWatchTime: ({required id, required duration, required position, required playIndex}) async {
-            await c.reportProgress({'ItemId': id, 'PositionTicks': position * 10000000, 'IsPaused': false, 'EventName': 'TimeUpdate'}).catchError((_) {});
+            final body = sessions[id];
+            if (body == null) return;
+            body['PositionTicks'] = position * 10000000;
+            await c.reportProgress({...body, 'EventName': 'TimeUpdate'}).catchError((_) {});
             if (duration > 0 && position >= duration - 2) {
-              await c.reportStopped({'ItemId': id, 'PositionTicks': position * 10000000}).catchError((_) {});
+              await finish(id);
             }
           },
         ),
       );
     }
-    await ctl.openNativePlayer(playlist: playlist, initialIndex: start);
+    final events = ctl.playerStateStream.listen((state) {
+      if (state.activityDestroyed) cancel();
+    });
+    try {
+      await ctl.openNativePlayer(playlist: playlist, initialIndex: start);
+      if (ctl.playerState.lastError != null) throw EmbyException('无法启动 Media3 播放器');
+      await _closed.future;
+    } finally {
+      await events.cancel();
+      for (final id in sessions.keys.toList()) {
+        await finish(id);
+      }
+    }
   }
 }

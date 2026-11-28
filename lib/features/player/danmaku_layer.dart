@@ -93,12 +93,23 @@ cd.DanmakuOption danmakuOption(Settings s, {double speedFactor = 1}) => cd.Danma
   safeArea: true,
 );
 
-class DanmakuLayer extends StatelessWidget {
+class DanmakuLayer extends StatefulWidget {
   const DanmakuLayer({required this.driver, required this.option, super.key});
   final DanmakuDriver driver;
   final cd.DanmakuOption option;
   @override
+  State<DanmakuLayer> createState() => _DanmakuLayerState();
+}
+
+class _DanmakuLayerState extends State<DanmakuLayer> {
+  @override
+  void dispose() {
+    widget.driver.controller = null;
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) => IgnorePointer(
-    child: cd.DanmakuScreen<void>(createdController: (c) => driver.controller = c, option: option),
+    child: cd.DanmakuScreen<void>(createdController: (c) => widget.driver.controller = c, option: widget.option),
   );
 }

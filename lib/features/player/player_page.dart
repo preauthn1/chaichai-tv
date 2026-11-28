@@ -12,6 +12,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../app/app_state.dart';
 import '../../app/services.dart';
 import '../../app/theme.dart';
+import '../../app/redaction.dart';
 import '../../app/ui/tv_widgets.dart';
 import '../../data/danmaku/danmaku_api.dart';
 import '../../data/emby/emby_client.dart';
@@ -29,11 +30,11 @@ import 'playback.dart';
 /// speed, subtitle delay/style, intro/outro skip, next-episode, progress reporting,
 /// error recovery (retry, switch route, transcode). Media3 engine is delegated.
 class PlayerPage extends StatefulWidget {
-  const PlayerPage({required this.app, required this.svc, required this.itemId, this.serverId, this.mediaSourceId, this.startTicks, this.directUrl, this.title, super.key});
+  const PlayerPage({required this.app, required this.svc, required this.itemId, this.serverId, this.mediaSourceId, this.startTicks, this.directUrl, this.title, this.entryId, super.key});
   final AppState app;
   final Services svc;
   final String itemId;
-  final String? serverId, mediaSourceId, directUrl, title;
+  final String? serverId, mediaSourceId, directUrl, title, entryId;
   final int? startTicks;
   @override
   State<PlayerPage> createState() => _PlayerPageState();
@@ -41,14 +42,17 @@ class PlayerPage extends StatefulWidget {
 
 enum _Overlay { none, controls, menu }
 
-class _PlayerPageState extends State<PlayerPage> {
+class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   late final mk.Player _player;
   late final mkv.VideoController _video;
   final _dm = DanmakuDriver();
   final _subs = <StreamSubscription>[];
-  late ServerConfig? _server;
+  ServerConfig? _server;
   EmbyClient? _client;
-  bool _ownClient = false;
+  late final bool _monitorSpeed;
+  Media3Engine? _media3;
+  bool _background = false, _leaving = false;
+  int _generation = 0;
 
   MediaItem? _item;
   PlaybackPlan? _plan;
@@ -70,20 +74,42 @@ class _PlayerPageState extends State<PlayerPage> {
   String? _skipPrompt;
   MediaItem? _next;
   bool _nextPrompted = false;
-  DateTime? _lastBack;
+
   String _resize = 'fit';
   int _attempt = 0;
-  bool _forceTranscode = false;
+  bool? _forceTranscode;
+  bool _reporting = false;
   bool _stoppedReported = false;
   Duration? _seekPreview;
   Timer? _seekCommit;
 
-  AppState get app => widget.app;
+  late final AppState app = widget.app;
+  late final Services _services = widget.svc;
   bool get _isDlna => widget.directUrl != null;
+  bool get _cast => _isDlna && widget.itemId == 'dlna';
+  bool _finishAfterOverlay = false;
+  Future<void> _castControl(String action, int? value) async {
+    if (_leaving || !mounted) return;
+    switch (action) {
+      case 'Play':
+        if (!_background) await _player.play();
+      case 'Pause':
+        await _player.pause();
+      case 'Stop':
+        _services.dlna.disconnected();
+        await _player.stop();
+        if (mounted && !_leaving) await _onCompleted();
+      case 'SetVolume':
+        await _player.setVolume(value!.toDouble());
+    }
+  }
 
+  static int _awakePlayers = 0;
   @override
   void initState() {
     super.initState();
+    _awakePlayers++;
+    WidgetsBinding.instance.addObserver(this);
     unawaited(WakelockPlus.enable());
     final s = app.settings;
     _speed = s.d('player.defaultSpeed');
@@ -108,11 +134,21 @@ class _PlayerPageState extends State<PlayerPage> {
         androidAttachSurfaceAfterVideoParameters: false,
       ),
     );
+    if (_cast) _services.dlna.control = _castControl;
     _subs.addAll([
-      _player.stream.position.listen((p) => _pos = p),
-      _player.stream.duration.listen((d) => setState(() => _dur = d)),
+      _player.stream.position.listen((p) {
+        _pos = p;
+        if (_cast) _services.dlna.position = p;
+      }),
+      _player.stream.duration.listen((d) {
+        if (_cast) _services.dlna.duration = d;
+        setState(() => _dur = d);
+      }),
       _player.stream.buffer.listen((b) => _buffer = b),
-      _player.stream.playing.listen((p) => setState(() => _playing = p)),
+      _player.stream.playing.listen((p) {
+        if (_cast) _services.dlna.playbackState(p);
+        setState(() => _playing = p);
+      }),
       _player.stream.buffering.listen((b) => setState(() => _buffering = b)),
       _player.stream.width.listen((w) {
         if ((w ?? 0) > 0 && !_firstFrame) setState(() => _firstFrame = true);
@@ -123,20 +159,47 @@ class _PlayerPageState extends State<PlayerPage> {
       _player.stream.error.listen(_onError),
       _player.stream.log.listen((l) {
         if (l.level == 'error' || l.level == 'warn') {
-          _mpvLog.add('[${l.prefix}] ${l.text}');
+          _mpvLog.add(redactCredentials('[${l.prefix}] ${l.text}').characters.take(500).toString());
           if (_mpvLog.length > 40) _mpvLog.removeAt(0);
         }
       }),
     ]);
     _tick = Timer.periodic(const Duration(milliseconds: 100), (_) => _onTick());
-    if (s.s('ui.netSpeed') != 'off') widget.svc.netSpeed.acquire();
+    _monitorSpeed = s.s('ui.netSpeed') != 'off';
+    if (_monitorSpeed) _services.netSpeed.acquire();
     unawaited(_init());
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _background = false;
+      unawaited(WakelockPlus.enable());
+    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden || state == AppLifecycleState.detached) {
+      if (_background) return;
+      _background = true;
+      if (_item != null && _plan != null) {
+        unawaited(app.settings.setBlob('player.checkpoint', {'item': _item!.id, 'server': _server!.id, 'entry': widget.entryId, 'ticks': durationToTicks(_pos)}));
+      }
+      _cancelHold();
+      unawaited(_player.pause());
+      unawaited(WakelockPlus.disable());
+      if (_plan != null) {
+        unawaited(_client?.reportProgress({..._progressBody(event: 'Pause'), 'IsPaused': true}).catchError((_) {}));
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _leaving = true;
+    _generation++;
+    if (_cast && _services.dlna.control == _castControl) _services.dlna.disconnected();
+    _media3?.cancel();
     _holdTimer?.cancel();
-    unawaited(_reportStopped());
+    final client = _client;
+    if (_media3 == null) unawaited(_reportStopped().whenComplete(() => client?.close()));
     for (final s in _subs) {
       s.cancel();
     }
@@ -144,39 +207,60 @@ class _PlayerPageState extends State<PlayerPage> {
     _tick?.cancel();
     _report?.cancel();
     _seekCommit?.cancel();
+    _promptTimer?.cancel();
     unawaited(_player.dispose());
     unawaited(_relay?.close());
-    if (_ownClient) _client?.close();
-    if (app.settings.s('ui.netSpeed') != 'off') widget.svc.netSpeed.release();
-    unawaited(WakelockPlus.disable());
+    if (_monitorSpeed) _services.netSpeed.release();
+    if (--_awakePlayers == 0) unawaited(WakelockPlus.disable());
     super.dispose();
   }
 
   Future<void> _init() async {
-    if (_isDlna) {
-      await _openUrl(widget.directUrl!, const {}, Duration.zero);
-      setState(() => _loading = false);
-      return;
-    }
-    _server = widget.serverId == null ? app.servers.active : app.servers.byId(widget.serverId!);
-    if (_server == null) return setState(() => _error = '找不到服务器');
-    if (_server!.id == app.servers.activeId && app.client != null) {
-      _client = app.client;
-    } else {
-      _client = app.clientFor(_server!);
-      _ownClient = true;
-    }
     try {
-      final item = await _client!.item(widget.itemId);
-      _item = item;
-      if (app.settings.s('player.engine') == 'media3' && Media3Engine.supported) {
-        // Hand over to the native Media3 Activity and close this page.
-        await Media3Engine(app).play(_client!, item, startTicks: widget.startTicks ?? 0, sourceId: widget.mediaSourceId);
-        if (mounted) context.pop();
+      if (_isDlna) {
+        await _openUrl(widget.directUrl!, const {}, Duration.zero);
+        if (mounted) setState(() => _loading = false);
         return;
       }
-      await _start(startTicks: widget.startTicks ?? (item.userData?.playbackPositionTicks ?? 0));
-      unawaited(_loadExtras());
+      _server = widget.serverId == null ? app.servers.active : app.servers.byId(widget.serverId!);
+      if (_server == null) return _fail('找不到服务器');
+      _client ??= app.clientFor(_server!);
+      final preloaded = app.preloadedEpisode;
+      final item = preloaded != null && app.preloadServer == _server!.id && preloaded.id == widget.itemId ? preloaded : await _client!.item(widget.itemId);
+      if (!mounted || _leaving) return;
+      app.preloadedEpisode = null;
+      _item = item;
+      var start = widget.startTicks ?? item.userData?.playbackPositionTicks ?? 0;
+      final checkpoint = app.settings.blob<Map>('player.checkpoint');
+      final restored = widget.entryId != null && checkpoint?['entry'] == widget.entryId && checkpoint?['server'] == _server!.id && checkpoint?['item'] == item.id && checkpoint?['ticks'] is int;
+      if (restored) start = checkpoint!['ticks'] as int;
+      final resume = restored ? 'auto' : app.settings.s('player.resumePrompt');
+      if (resume == 'start') start = 0;
+      if (resume == 'ask' && start > 0) {
+        final choice = await pickTv<bool>(context, title: '播放进度', selected: true, options: [(true, '继续播放', formatDuration(ticksToDuration(start))), (false, '从头播放', null)]);
+        if (!mounted) return;
+        if (choice == null) {
+          context.pop();
+          return;
+        }
+        if (!choice) start = 0;
+      }
+      if (app.settings.s('player.engine') == 'media3' && Media3Engine.supported && _client!.proxy == null) {
+        // Hand over to the native Media3 Activity and close this page.
+        _media3 = Media3Engine(app);
+        final nativeClient = _client!;
+        try {
+          await _media3!.play(nativeClient, item, startTicks: start, sourceId: widget.mediaSourceId);
+        } finally {
+          _media3 = null;
+          if (!mounted || _leaving) nativeClient.close();
+        }
+        if (mounted && !_leaving && ModalRoute.of(context)?.isCurrent == true) context.pop();
+        return;
+      }
+      if (app.settings.s('player.engine') == 'media3' && _client!.proxy != null) app.toast('使用 MPV 通过所选代理播放');
+      await _start(startTicks: start);
+      if (mounted && !_leaving) unawaited(_loadExtras());
     } catch (e) {
       _fail('$e', detail: e is EmbyException ? '请求URL: ${e.url ?? ''}\n状态码: ${e.status ?? '-'}' : null);
     }
@@ -185,6 +269,10 @@ class _PlayerPageState extends State<PlayerPage> {
   String get _group => _item?.seriesId ?? _item?.id ?? widget.itemId;
 
   Future<void> _start({required int startTicks, MediaSource? source, MediaStream? audio, MediaStream? subtitle, bool keepTracks = false}) async {
+    if (!mounted || _leaving) return;
+    final gen = ++_generation;
+    await _reportStopped();
+    if (!mounted || gen != _generation) return;
     final item = _item!;
     final s = app.settings;
     final sid = _server!.id;
@@ -193,17 +281,25 @@ class _PlayerPageState extends State<PlayerPage> {
       _error = null;
       _firstFrame = false;
     });
-    final src = source ?? pickVersion(item.mediaSources, s, app.memory, sid, _group, preferId: widget.mediaSourceId);
+    final src = source ?? (item.mediaSources.isEmpty ? MediaSource({}) : pickVersion(item.mediaSources, s, app.memory, sid, _group, preferId: widget.mediaSourceId));
     final a = keepTracks ? audio : (audio ?? pickAudio(src, s, app.memory, sid, _group));
     final sub = keepTracks ? subtitle : (subtitle ?? pickSubtitle(src, s, app.memory, sid, _group, a));
     final plan = await resolvePlayback(_client!, item, s, source: src, audio: a, subtitle: sub, startTicks: startTicks, forceTranscode: _forceTranscode);
+    if (!mounted || gen != _generation || _leaving) {
+      final live = plan.source.liveStreamId;
+      if (live != null) await _client?.closeLiveStream(live).catchError((_) {});
+      return;
+    }
     _plan = plan;
+    _stoppedReported = false;
     _audio = a;
     _subtitle = sub;
     final rememberedSub = app.memory.subtitle(sid, _group);
     if (rememberedSub != null && rememberedSub['delayMs'] is num) _subDelayMs = (rememberedSub['delayMs'] as num).toInt();
-    await _openUrl(plan.url, plan.headers, plan.method == 'Transcode' ? Duration.zero : ticksToDuration(startTicks));
+    await _openUrl(plan.url, plan.headers, ticksToDuration(startTicks));
+    if (!mounted || gen != _generation || _leaving) return;
     await _applyTracks();
+    if (!mounted || gen != _generation || _leaving) return;
     setState(() => _loading = false);
     _stoppedReported = false;
     await _reportStart();
@@ -223,28 +319,44 @@ class _PlayerPageState extends State<PlayerPage> {
       await np.setProperty('cache-secs', '${s.i('decoder.bufferSec')}');
       await np.setProperty('demuxer-max-bytes', '${s.i('decoder.bufferMb')}MiB');
       if (s.b('decoder.audioPassthrough')) await np.setProperty('audio-spdif', 'ac3,eac3,dts,dts-hd,truehd');
-      final font = widget.svc.fonts.selectedPath;
+      final font = _services.fonts.selectedPath;
       if (font != null) {
-        await np.setProperty('sub-fonts-dir', widget.svc.fonts.dir);
-        await np.setProperty('sub-font', widget.svc.fonts.selectedName ?? '');
+        await np.setProperty('sub-fonts-dir', _services.fonts.dir);
+        await np.setProperty('sub-font', _services.fonts.selectedName ?? '');
       }
       // Local proxy so mpv's own HTTP requests follow the app's network setting.
       // mpv cannot answer mihomo's 407 challenge (no realm), so credentials are added by a
-      // loopback relay that forwards only to this server's hosts.
-      final proxy = _server == null ? null : app.proxyForServer(_server!);
+      // loopback relay that follows media redirects using the selected upstream.
+      final proxy = _server == null ? app.proxyForHost(Uri.parse(url).host, media: true) : app.proxyForServer(_server!);
+      await _relay?.close();
+      _relay = null;
+      if (!mounted || _leaving) return;
       if (proxy != null) {
-        _relay ??= await MediaProxyRelay.start(proxy);
+        if (proxy.port == 0) throw StateError('所选代理未就绪，请先启动代理再重试');
+        final relay = await MediaProxyRelay.start(proxy);
+        if (!mounted || _leaving) {
+          await relay.close();
+          return;
+        }
+        _relay = relay;
         await np.setProperty('http-proxy', _relay!.url);
       } else {
         await np.setProperty('http-proxy', '');
       }
-      if (_server?.trustAllCerts == true) await np.setProperty('tls-verify', 'no');
+      await np.setProperty('tls-verify', _server?.trustAllCerts == true && _client?.ownsUrl(Uri.parse(url)) == true ? 'no' : 'yes');
       await np.setProperty('network-timeout', '30');
       // HTTPS servers behind CDNs: let mpv reconnect instead of failing on a dropped range.
       await np.setProperty('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5');
     }
     // Properties above (proxy, TLS) must be in place before the stream is opened.
-    await _player.open(mk.Media(url, httpHeaders: headers, start: start > Duration.zero ? start : null), play: true);
+    if (!mounted || _leaving) return;
+    await _player.open(
+      mk.Media(url, httpHeaders: headers, start: start > Duration.zero ? start : null),
+      play: !_background,
+    );
+    if (!mounted || _leaving) return;
+    if (_background) await _player.pause();
+    if (_cast) await _player.setVolume(_services.dlna.volume.toDouble());
     await _player.setRate(_speed);
   }
 
@@ -261,9 +373,10 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     if (plan.method == 'Transcode') return; // server already burned/selected tracks
     await Future<void>.delayed(const Duration(milliseconds: 300));
+    if (!mounted || _leaving) return;
     final tracks = _player.state.tracks;
     if (_audio != null) {
-      final ai = src.audios.indexOf(_audio!);
+      final ai = src.audios.indexWhere((s) => s.index == _audio!.index);
       final real = tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
       if (ai >= 0 && ai < real.length) await _player.setAudioTrack(real[ai]);
     }
@@ -271,7 +384,7 @@ class _PlayerPageState extends State<PlayerPage> {
       await _player.setSubtitleTrack(mk.SubtitleTrack.no());
     } else if (!_subtitle!.isExternal) {
       final internal = src.subtitles.where((s) => !s.isExternal).toList();
-      final si = internal.indexOf(_subtitle!);
+      final si = internal.indexWhere((s) => s.index == _subtitle!.index);
       final real = tracks.subtitle.where((t) => t.id != 'auto' && t.id != 'no' && !t.uri).toList();
       if (si >= 0 && si < real.length) await _player.setSubtitleTrack(real[si]);
     }
@@ -287,30 +400,46 @@ class _PlayerPageState extends State<PlayerPage> {
         _applyDanmaku(r.$1, r.$2);
       }
     }
+    if (!mounted || _leaving) return;
+    if (app.settings.b('sub.autoOnline') && app.settings.s('sub.assrtToken').isNotEmpty && _plan?.source.subtitles.isEmpty == true) {
+      await _menuOnlineSub(automatic: true);
+      if (!mounted || _leaving) return;
+    }
     // Skip segments
-    final seg = await widget.svc.introOutro.resolve(sid, item);
+    final seg = await _services.introOutro.resolve(sid, item);
     if (mounted) setState(() => _skip = seg);
     // Next episode
     if (item.isEpisode && item.seriesId != null) {
       try {
         final eps = await _client!.episodes(item.seriesId!);
         final i = eps.indexWhere((e) => e.id == item.id);
-        if (i >= 0 && i + 1 < eps.length) _next = eps[i + 1];
+        if (!mounted || _leaving) return;
+        if (i >= 0 && i + 1 < eps.length) {
+          _next = eps[i + 1];
+          if (app.settings.b('player.preloadNext')) {
+            final full = await _client!.item(_next!.id);
+            if (!mounted || _leaving) return;
+            app.preloadServer = sid;
+            app.preloadedEpisode = full;
+          }
+        }
       } catch (_) {}
     }
+    if (!mounted || _leaving) return;
     // Trakt cloud progress prompt
     unawaited(
-      widget.svc.trakt
+      _services.trakt
           .compareProgress(item, _pos)
           .then((cloud) async {
-            if (cloud == null || !mounted) return;
-            if (await confirmTv(context, 'Trakt 云端进度', '云端记录播放到 ${formatDuration(cloud)}，是否跳转？', ok: '跳转播放')) await _player.seek(cloud);
+            if (cloud == null || !mounted || ModalRoute.of(context)?.isCurrent != true) return;
+            if (await confirmTv(context, 'Trakt 云端进度', '云端记录播放到 ${formatDuration(cloud)}，是否跳转？', ok: '跳转播放') && mounted) await _player.seek(cloud);
           })
           .catchError((_) {}),
     );
   }
 
   void _applyDanmaku(DanmakuMatch m, List<DanmakuComment> all) {
+    if (!mounted) return;
     final s = app.settings;
     final filtered = filterDanmaku(
       all,
@@ -326,9 +455,17 @@ class _PlayerPageState extends State<PlayerPage> {
     app.toast('已加载 ${filtered.length} 条弹幕：${m.animeTitle} ${m.episodeTitle}');
   }
 
+  Timer? _promptTimer;
+  int _lastControlSecond = -1;
+
   void _onTick() {
     if (!mounted) return;
     final secs = _pos.inMilliseconds / 1000;
+    if (_background || _leaving) return;
+    if (_finishAfterOverlay && ModalRoute.of(context)?.isCurrent == true) {
+      unawaited(_onCompleted());
+      return;
+    }
     if (_dmOn) _dm.tick(secs, playing: _playing && !_buffering);
     final s = app.settings;
     final sk = _skip;
@@ -337,7 +474,8 @@ class _PlayerPageState extends State<PlayerPage> {
         _introPrompted = true;
         if (s.b('skip.introConfirm')) {
           setState(() => _skipPrompt = 'intro');
-          Timer(Duration(seconds: s.i('skip.promptSec').clamp(3, 30)), () {
+          _promptTimer?.cancel();
+          _promptTimer = Timer(Duration(seconds: s.i('skip.promptSec').clamp(3, 30)), () {
             if (mounted && _skipPrompt == 'intro') setState(() => _skipPrompt = null);
           });
         } else {
@@ -359,12 +497,23 @@ class _PlayerPageState extends State<PlayerPage> {
       _nextPrompted = true;
       setState(() => _skipPrompt = 'next');
     }
-    if (_overlay != _Overlay.none || _seekPreview != null) setState(() {});
+    if (_overlay == _Overlay.controls && _lastControlSecond != _pos.inSeconds) {
+      _lastControlSecond = _pos.inSeconds;
+      setState(() {});
+    }
   }
 
-  Future<void> _onCompleted() async {
+  Future<void> _onCompleted({bool explicitNext = false}) async {
+    if (_leaving || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      _finishAfterOverlay = true;
+      return;
+    }
+    _finishAfterOverlay = false;
+    _leaving = true;
+    if (_item != null && _progress >= 90) unawaited(_services.trakt.addHistory(_item!).catchError((_) {}));
     await _reportStopped();
-    if (_next != null && app.settings.b('player.autoNext') && mounted) {
+    if (mounted && _next != null && (explicitNext || app.settings.b('player.autoNext'))) {
       final n = _next!;
       context.pushReplacement('/player/${n.id}?server=${_server!.id}&start=0&t=${DateTime.now().millisecondsSinceEpoch}');
     } else if (mounted) {
@@ -373,8 +522,8 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _onError(String e) {
-    if (!mounted || _error != null) return;
-    if (_firstFrame && _attempt == 0) {
+    if (!mounted || _leaving || _error != null) return;
+    if (!_isDlna && _firstFrame && _attempt == 0) {
       // Transient mid-playback error: one silent retry from the current position.
       _attempt++;
       unawaited(_retry());
@@ -383,23 +532,31 @@ class _PlayerPageState extends State<PlayerPage> {
     final via = _relay != null ? '经由代理（${app.settings.s('net.mode') == 'mihomo' ? 'mihomo 节点' : '自定义代理'}）' : '直连';
     _fail(
       '播放失败：$e',
-      detail: [if (_plan != null) '方法: ${_plan!.method} · $via', if (_plan != null) '地址: ${_redact(_plan!.url)}', if (_mpvLog.isNotEmpty) '播放器日志:\n${_mpvLog.map(_redact).join('\n')}'].join('\n'),
+      detail: [if (_plan != null) '方法: ${_plan!.method} · $via', if (_plan != null) '地址: ${redactCredentials(_plan!.url)}', if (_mpvLog.isNotEmpty) '播放器日志:\n${_mpvLog.join('\n')}'].join('\n'),
     );
   }
-
-  static String _redact(String t) => t.replaceAll(RegExp(r'((?:api_key|ApiKey|X-Emby-Token|Token)[=:]\s*"?)[^&"\s,]+', caseSensitive: false), r'$1***');
 
   void _fail(String msg, {String? detail}) {
     if (!mounted) return;
     setState(() {
-      _error = msg;
-      _errorDetail = detail;
+      _cancelHold();
+      _overlay = _Overlay.none;
+      _skipPrompt = null;
+      _error = redactCredentials(msg);
+      _errorDetail = detail == null ? null : redactCredentials(detail);
       _loading = false;
     });
   }
 
   Future<void> _retry({bool transcode = false}) async {
-    _forceTranscode = transcode || _forceTranscode;
+    if (transcode) _forceTranscode = true;
+    if (_item == null) {
+      setState(() {
+        _error = null;
+        _loading = true;
+      });
+      return _init();
+    }
     final at = durationToTicks(_pos);
     setState(() => _error = null);
     try {
@@ -430,17 +587,24 @@ class _PlayerPageState extends State<PlayerPage> {
   };
 
   Future<void> _reportStart() async {
+    final gen = _generation;
     if (_client == null || _item == null) return;
     try {
       await _client!.reportStart(_progressBody());
     } catch (_) {}
     _report?.cancel();
+    if (!mounted || _leaving || _stoppedReported || gen != _generation) return;
     _report = Timer.periodic(Duration(seconds: app.settings.i('player.reportInterval')), (_) async {
+      if (_background || _reporting || _stoppedReported) return;
+      _reporting = true;
       try {
         await _client!.reportProgress(_progressBody(event: 'TimeUpdate'));
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        _reporting = false;
+      }
     });
-    unawaited(widget.svc.trakt.scrobble(_item!, 'start', _progress).catchError((_) {}));
+    unawaited(_services.trakt.scrobble(_item!, 'start', _progress).catchError((_) {}));
   }
 
   double get _progress => _dur.inMilliseconds == 0 ? 0 : (_pos.inMilliseconds / _dur.inMilliseconds * 100).clamp(0, 100);
@@ -450,12 +614,18 @@ class _PlayerPageState extends State<PlayerPage> {
     _stoppedReported = true;
     _report?.cancel();
     final body = _progressBody();
+    final client = _client!;
+    final liveId = _plan!.source.liveStreamId;
+    final state = app;
+    final trakt = _services.trakt;
+    final item = _item!;
+    final progress = _progress;
     try {
-      await _client!.reportStopped(body);
-      if (_plan!.source.liveStreamId != null) await _client!.closeLiveStream(_plan!.source.liveStreamId!);
+      await client.reportStopped(body);
     } catch (_) {}
-    unawaited(widget.svc.trakt.scrobble(_item!, 'stop', _progress).catchError((_) {}));
-    app.homeCache.clear();
+    if (liveId != null) await client.closeLiveStream(liveId).catchError((_) {});
+    unawaited(trakt.scrobble(item, 'stop', progress).catchError((_) {}));
+    state.homeCache.clear();
   }
 
   // ---------------- input ----------------
@@ -471,7 +641,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final base = _seekPreview ?? _pos;
     var t = base + Duration(seconds: seconds);
     if (t < Duration.zero) t = Duration.zero;
-    if (_dur > Duration.zero && t > _dur) t = _dur - const Duration(seconds: 1);
+    if (_dur > Duration.zero && t > _dur) t = _dur;
     setState(() => _seekPreview = t);
     _showControls();
     _seekCommit?.cancel();
@@ -480,66 +650,65 @@ class _PlayerPageState extends State<PlayerPage> {
       if (target == null) return;
       await _player.seek(target);
       _dm.reset();
-      if (mounted) setState(() => _seekPreview = null);
+      if (mounted && _seekPreview == target) setState(() => _seekPreview = null);
     });
   }
 
   bool _holdSpeed = false;
   Timer? _holdTimer;
 
-  bool _isOk(LogicalKeyboardKey k) => k == LogicalKeyboardKey.select || k == LogicalKeyboardKey.enter;
+  LogicalKeyboardKey? _okDown;
+  String? _promptAtDown;
+  Duration? _lastSeekEvent;
+
+  void _cancelHold() {
+    _okDown = null;
+    _holdTimer?.cancel();
+    if (_holdSpeed) {
+      _holdSpeed = false;
+      unawaited(_player.setRate(_speed));
+    }
+  }
 
   KeyEventResult _onKey(FocusNode n, KeyEvent e) {
     final key = e.logicalKey;
-    // Hold OK: temporary fast-forward rate; release restores. Short press still toggles pause.
-    if (_isOk(key) && _skipPrompt == null && _error == null && _overlay != _Overlay.menu) {
-      final hold = app.settings.d('player.holdSpeed');
-      if (e is KeyDownEvent) {
-        _holdTimer?.cancel();
-        if (hold > 1) {
+    if (_loading || _error != null || _overlay == _Overlay.menu || _leaving) return KeyEventResult.ignored;
+    if ({LogicalKeyboardKey.select, LogicalKeyboardKey.enter, LogicalKeyboardKey.numpadEnter, LogicalKeyboardKey.gameButtonA}.contains(key)) {
+      if (e is KeyDownEvent && _okDown == null) {
+        _okDown = key;
+        _promptAtDown = _skipPrompt;
+        final hold = app.settings.d('player.holdSpeed');
+        if (_skipPrompt == null && hold > 1) {
           _holdTimer = Timer(const Duration(milliseconds: 450), () {
             _holdSpeed = true;
             unawaited(_player.setRate(hold));
-            app.toast('${hold}x 快进中，松开恢复');
           });
-          return KeyEventResult.handled;
         }
-      } else if (e is KeyRepeatEvent) {
-        return KeyEventResult.handled;
-      } else if (e is KeyUpEvent) {
-        final wasPending = _holdTimer?.isActive ?? false;
-        _holdTimer?.cancel();
-        if (_holdSpeed) {
-          _holdSpeed = false;
-          unawaited(_player.setRate(_speed));
-          return KeyEventResult.handled;
-        }
-        if (wasPending) {
-          _player.playOrPause();
+      } else if (e is KeyUpEvent && _okDown == key) {
+        final short = !_holdSpeed && _promptAtDown == _skipPrompt;
+        _cancelHold();
+        if (short && _skipPrompt != null) {
+          _acceptSkip();
+        } else if (short) {
+          unawaited(_player.playOrPause());
           _showControls();
-          return KeyEventResult.handled;
         }
-        return KeyEventResult.ignored;
       }
+      return KeyEventResult.handled;
     }
     if (e is KeyUpEvent) return KeyEventResult.ignored;
-    if (_error != null || _overlay == _Overlay.menu) return KeyEventResult.ignored;
     final k = e.logicalKey;
     final step = app.settings.i('player.seekStep');
     final repeat = e is KeyRepeatEvent;
-    if (_skipPrompt != null && (k == LogicalKeyboardKey.select || k == LogicalKeyboardKey.enter)) {
-      _acceptSkip();
+    if ([LogicalKeyboardKey.arrowLeft, LogicalKeyboardKey.mediaRewind, LogicalKeyboardKey.arrowRight, LogicalKeyboardKey.mediaFastForward].contains(k)) {
+      if (!repeat || _lastSeekEvent == null || e.timeStamp - _lastSeekEvent! >= const Duration(milliseconds: 220)) {
+        _lastSeekEvent = e.timeStamp;
+        final dir = k == LogicalKeyboardKey.arrowLeft || k == LogicalKeyboardKey.mediaRewind ? -1 : 1;
+        _seekBy(dir * step * (repeat ? 3 : 1));
+      }
       return KeyEventResult.handled;
     }
-    if (k == LogicalKeyboardKey.arrowLeft || k == LogicalKeyboardKey.mediaRewind) {
-      _seekBy(-(repeat ? step * 3 : step));
-      return KeyEventResult.handled;
-    }
-    if (k == LogicalKeyboardKey.arrowRight || k == LogicalKeyboardKey.mediaFastForward) {
-      _seekBy(repeat ? step * 3 : step);
-      return KeyEventResult.handled;
-    }
-    if (k == LogicalKeyboardKey.select || k == LogicalKeyboardKey.enter || k == LogicalKeyboardKey.mediaPlayPause || k == LogicalKeyboardKey.space) {
+    if (k == LogicalKeyboardKey.mediaPlayPause || k == LogicalKeyboardKey.space) {
       if (repeat) return KeyEventResult.handled;
       _player.playOrPause();
       _showControls();
@@ -563,7 +732,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return KeyEventResult.handled;
     }
     if (k == LogicalKeyboardKey.mediaTrackNext && _next != null) {
-      unawaited(_onCompleted());
+      if (!repeat) unawaited(_onCompleted(explicitNext: true));
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -571,24 +740,21 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<bool> _onBack() async {
     if (ModalRoute.of(context)?.isCurrent == false) return false;
+    _cancelHold();
     if (_skipPrompt != null) {
       setState(() => _skipPrompt = null);
       return true;
     }
-    if (_overlay == _Overlay.controls) {
+    if (_overlay == _Overlay.controls || _seekPreview != null) {
+      _seekCommit?.cancel();
+      _seekPreview = null;
       setState(() => _overlay = _Overlay.none);
       return true;
     }
-    if (app.settings.b('player.backTwiceExit') && _error == null) {
-      final now = DateTime.now();
-      if (_lastBack == null || now.difference(_lastBack!) > const Duration(seconds: 2)) {
-        _lastBack = now;
-        app.toast('再按一次返回退出播放');
-        return true;
-      }
+    if (!_leaving) {
+      _leaving = true;
+      context.pop();
     }
-    await _reportStopped();
-    if (mounted) context.pop();
     return true;
   }
 
@@ -599,12 +765,13 @@ class _PlayerPageState extends State<PlayerPage> {
       _player.seek(Duration(milliseconds: (_skip!.introEnd! * 1000).round()));
       _dm.reset();
     } else if (p == 'outro' || p == 'next') {
-      unawaited(_onCompleted());
+      unawaited(_onCompleted(explicitNext: true));
     }
   }
 
   // ---------------- menus ----------------
   Future<void> _openMenu() async {
+    _cancelHold();
     setState(() => _overlay = _Overlay.menu);
     try {
       final r = await pickTv<String>(
@@ -614,14 +781,14 @@ class _PlayerPageState extends State<PlayerPage> {
           ('speed', '倍速', '${_speed}x'),
           if (_item != null && _item!.mediaSources.length > 1) ('version', '版本选择', _plan == null ? null : versionLabel(_plan!.source)),
           if ((_plan?.source.audios.length ?? 0) > 0) ('audio', '音轨选择', _audio?.label),
-          ('subtitle', '字幕选择', _subtitle?.label ?? '关闭'),
+          if (_plan != null) ('subtitle', '字幕选择', _subtitle?.label ?? '关闭'),
           ('subdelay', '字幕延迟', '${(_subDelayMs / 1000).toStringAsFixed(1)} 秒'),
           ('onlinesub', '在线字幕', 'ASSRT 搜索'),
-          ('danmaku', '弹幕', _dmMatch == null ? (_dmOn ? '未匹配' : '已关闭') : '${_dmOn ? '开' : '关'} · ${_dm.count} 条'),
+          if (_item != null) ('danmaku', '弹幕', _dmMatch == null ? (_dmOn ? '未匹配' : '已关闭') : '${_dmOn ? '开' : '关'} · ${_dm.count} 条'),
           ('resize', '画面比例', _resizeLabel(_resize)),
-          ('quality', '转码质量', _plan?.method == 'Transcode' ? '转码中' : '直接播放'),
+          if (_plan != null) ('quality', '转码质量', _plan?.method == 'Transcode' ? '转码中' : '直接播放'),
           if (_item?.isEpisode == true) ('episodes', '选集', null),
-          ('skipmark', '片头片尾', _skip == null ? '未标记' : _skip!.source),
+          if (_item != null) ('skipmark', '片头片尾', _skip == null ? '未标记' : _skip!.source),
           if (_item != null && _item!.chapters.isNotEmpty) ('chapters', '章节', '${_item!.chapters.length} 个'),
           if (_server != null && _server!.backupRoutes.isNotEmpty) ('route', '切换线路', _server!.activeRoute?.alias ?? '主线路'),
           ('info', '媒体信息', null),
@@ -684,10 +851,13 @@ class _PlayerPageState extends State<PlayerPage> {
           );
           if (v != null) {
             await app.switchRoute(_server!, v.isEmpty ? null : v);
-            _server = app.servers.byId(_server!.id);
-            if (_ownClient) _client?.close();
+            final server = app.servers.byId(_server!.id);
+            if (server == null) return _fail('找不到服务器');
+            _server = server;
+            await _reportStopped();
+            if (!mounted) return;
+            _client?.close();
             _client = app.clientFor(_server!);
-            _ownClient = true;
             await _retry();
           }
         case 'info':
@@ -697,6 +867,8 @@ class _PlayerPageState extends State<PlayerPage> {
           _dm.reset();
           _introPrompted = _outroPrompted = _nextPrompted = false;
       }
+    } catch (e) {
+      _fail('$e');
     } finally {
       if (mounted) setState(() => _overlay = _Overlay.none);
     }
@@ -755,7 +927,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final sub = v < 0 ? null : list.firstWhere((x) => x.index == v);
     await app.memory.setSubtitle(_server!.id, _group, language: sub?.language, index: v, off: sub == null, title: sub?.title, delayMs: _subDelayMs);
     _subtitle = sub;
-    if (_plan!.method == 'Transcode' && sub != null && !sub.isTextSubtitleStream) {
+    if (_plan!.method == 'Transcode') {
       await _start(startTicks: durationToTicks(_pos), source: _plan!.source, audio: _audio, subtitle: sub, keepTracks: true);
     } else if (sub != null && (sub.isExternal || sub.deliveryMethod == 'External' || _plan!.method == 'Transcode')) {
       final fmt = (sub.codec ?? 'srt') == 'subrip' ? 'srt' : (sub.codec ?? 'srt');
@@ -785,7 +957,7 @@ class _PlayerPageState extends State<PlayerPage> {
     app.toast('字幕延迟 ${(_subDelayMs / 1000).toStringAsFixed(1)} 秒');
   }
 
-  Future<void> _menuOnlineSub() async {
+  Future<void> _menuOnlineSub({bool automatic = false}) async {
     if (app.settings.s('sub.assrtToken').isEmpty) {
       app.toast('请先在设置-字幕中填写 ASSRT Token（可用手机扫码配置）', error: true);
       return;
@@ -794,12 +966,13 @@ class _PlayerPageState extends State<PlayerPage> {
         ? '${_item!.seriesName ?? ''} S${(_item!.parentIndexNumber ?? 1).toString().padLeft(2, '0')}E${(_item!.indexNumber ?? 1).toString().padLeft(2, '0')}'
         : (_item?.name ?? widget.title ?? '');
     try {
-      final list = await widget.svc.assrt.search(q);
+      final list = await _services.assrt.search(q);
       if (!mounted) return;
       if (list.isEmpty) return app.toast('ASSRT 没有找到「$q」的字幕');
-      final pick = await pickTv<int>(context, title: '在线字幕：$q', options: [for (final s in list) (s.id, s.title, s.lang)]);
+      final pick = automatic ? list.first.id : await pickTv<int>(context, title: '在线字幕：$q', options: [for (final s in list) (s.id, s.title, s.lang)]);
       if (pick == null) return;
-      final url = await widget.svc.assrt.downloadUrl(pick);
+      final url = await _services.assrt.downloadUrl(pick);
+      if (!mounted || _leaving) return;
       if (url == null) return app.toast('获取字幕地址失败', error: true);
       await _player.setSubtitleTrack(mk.SubtitleTrack.uri(url, title: 'ASSRT', language: 'chi'));
       app.toast('已加载在线字幕');
@@ -838,15 +1011,8 @@ class _PlayerPageState extends State<PlayerPage> {
         await _danmakuSearch(_item?.seriesName ?? _item?.name ?? '');
       case 'phone':
         app.toast('请在手机控制页的「弹幕搜索」输入关键词');
-        final sub = widget.svc.console.danmakuSearchInput.first.timeout(const Duration(minutes: 3));
-        context.push('/phone?purpose=danmaku');
-        try {
-          final q = await sub;
-          if (mounted) {
-            context.pop();
-            await _danmakuSearch(q);
-          }
-        } catch (_) {}
+        final q = await context.push<String>('/phone?purpose=danmaku');
+        if (q != null && mounted) await _danmakuSearch(q);
       case 'offset':
         final o = await pickTv<double>(
           context,
@@ -891,6 +1057,7 @@ class _PlayerPageState extends State<PlayerPage> {
     );
     if (ai == null || !mounted) return;
     final a = results[ai].$1;
+    if (a.episodes.isEmpty) return app.toast('该作品暂无弹幕分集');
     final guess = (_item?.indexNumber ?? 1) - 1;
     final ei = await pickTv<int>(context, title: a.title, selected: guess.clamp(0, a.episodes.length - 1), options: [for (var i = 0; i < a.episodes.length; i++) (i, a.episodes[i].$2, null)]);
     if (ei == null) return;
@@ -937,7 +1104,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _menuSkipMark() async {
     final secs = _pos.inMilliseconds / 1000;
-    final m = widget.svc.introOutro.manual(_server!.id, _item!);
+    final m = _services.introOutro.manual(_server!.id, _item!);
     final v = await pickTv<String>(
       context,
       title: '片头片尾（应用于整部剧）',
@@ -963,7 +1130,7 @@ class _PlayerPageState extends State<PlayerPage> {
       case 'settings':
         if (mounted) await context.push('/settings/s/skip');
     }
-    final seg = await widget.svc.introOutro.resolve(_server!.id, _item!);
+    final seg = await _services.introOutro.resolve(_server!.id, _item!);
     if (mounted) setState(() => _skip = seg);
     if (v != 'settings') app.toast('已保存');
   }
@@ -981,6 +1148,7 @@ class _PlayerPageState extends State<PlayerPage> {
     await showTvDialog(
       context,
       title: '媒体信息',
+      readOnlyBody: true,
       content: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1024,6 +1192,9 @@ class _PlayerPageState extends State<PlayerPage> {
       onBackButtonPressed: _onBack,
       child: Focus(
         autofocus: true,
+        onFocusChange: (focus) {
+          if (!focus) _cancelHold();
+        },
         onKeyEvent: _onKey,
         child: ColoredBox(
           color: const Color(0xFF000000),
@@ -1033,7 +1204,7 @@ class _PlayerPageState extends State<PlayerPage> {
               Center(
                 child: AspectRatio(
                   aspectRatio: _aspect ?? (MediaQuery.of(context).size.aspectRatio),
-                  child: mkv.Video(controller: _video, controls: mkv.NoVideoControls, fit: _aspect != null ? BoxFit.fill : _fit, fill: const Color(0xFF000000)),
+                  child: mkv.Video(wakelock: false, controller: _video, controls: mkv.NoVideoControls, fit: _aspect != null ? BoxFit.fill : _fit, fill: const Color(0xFF000000)),
                 ),
               ),
               if (_dmOn)
@@ -1055,12 +1226,12 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ),
               if (_error != null) _errorView(p),
-              if (_skipPrompt != null) Positioned(right: Tv.safeH, bottom: 110, child: _skipButton(p)),
+              if (_skipPrompt != null) Positioned(right: Tv.overscan(context).right, bottom: Tv.overscan(context).bottom + 83, child: _skipButton(p)),
               if (_overlay == _Overlay.controls || _seekPreview != null) _controls(p),
               if (s.b('player.showClock') && _overlay != _Overlay.none)
                 Positioned(
-                  top: Tv.safeV,
-                  right: Tv.safeH,
+                  top: Tv.overscan(context).top,
+                  right: Tv.overscan(context).right,
                   child: Text(DateFormat('HH:mm').format(DateTime.now()), style: context.type.subtitle?.copyWith(color: const Color(0xFFFFFFFF))),
                 ),
             ],
@@ -1071,7 +1242,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Widget _speedText() => ValueListenableBuilder<double>(
-    valueListenable: widget.svc.netSpeed.bytesPerSecond,
+    valueListenable: _services.netSpeed.bytesPerSecond,
     builder: (c, v, _) => Text(v >= 1048576 ? '${(v / 1048576).toStringAsFixed(1)} MB/s' : '${(v / 1024).toStringAsFixed(0)} KB/s', style: const TextStyle(color: Color(0xFFFFFFFF), fontSize: 14)),
   );
 
@@ -1101,7 +1272,7 @@ class _PlayerPageState extends State<PlayerPage> {
             gradient: LinearGradient(begin: Alignment.bottomCenter, end: Alignment.topCenter, colors: [Color(0xDD000000), Color(0x00000000)], stops: [0, .45]),
           ),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(Tv.safeH, Tv.safeV, Tv.safeH, Tv.safeV),
+            padding: Tv.overscan(context),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.end,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1119,12 +1290,12 @@ class _PlayerPageState extends State<PlayerPage> {
                     const SizedBox(width: 8),
                     Text(
                       '${formatDuration(pos)} / ${formatDuration(_dur)}',
-                      style: TextStyle(color: const Color(0xFFFFFFFF), fontSize: 15 * scale, fontFeatures: const [FontFeature.tabularFigures()]),
+                      style: TextStyle(color: const Color(0xFFFFFFFF), fontSize: (15 * scale).clamp(14, 20), fontFeatures: const [FontFeature.tabularFigures()]),
                     ),
                     const Spacer(),
                     Text(
                       [if (_speed != 1) '${_speed}x', if (_plan != null) _plan!.method == 'Transcode' ? '转码' : '直接播放', if (_dmMatch != null && _dmOn) '弹幕 ${_dm.count}'].join('  ·  '),
-                      style: TextStyle(color: const Color(0xCCFFFFFF), fontSize: 13 * scale),
+                      style: TextStyle(color: const Color(0xCCFFFFFF), fontSize: (14 * scale).clamp(14, 20)),
                     ),
                   ],
                 ),
@@ -1156,7 +1327,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 const SizedBox(height: 8),
                 Text(
                   '左右快退快进  确认暂停/播放  下键打开菜单  返回退出',
-                  style: TextStyle(color: const Color(0x99FFFFFF), fontSize: 12 * scale),
+                  style: TextStyle(color: const Color(0x99FFFFFF), fontSize: (14 * scale).clamp(14, 20)),
                 ),
               ],
             ),
@@ -1184,22 +1355,22 @@ class _PlayerPageState extends State<PlayerPage> {
           children: [
             Text('播放失败', style: context.type.subtitle),
             const SizedBox(height: 8),
-            Text(_error!, maxLines: 3, overflow: TextOverflow.ellipsis, style: context.type.body),
-            if (_errorDetail != null && _errorDetail!.isNotEmpty)
-              PadTop(
-                8,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 220),
-                  // Focusable so the remote can scroll through the whole log.
-                  child: _ErrorDetail(text: _errorDetail!),
+            PadTop(
+              8,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 220),
+                // Focusable so the remote can scroll through the whole log.
+                child: TvScrollableBody(
+                  child: Text([_error!, if (_errorDetail?.isNotEmpty == true) _errorDetail!].join('\n'), style: context.type.caption?.copyWith(fontFamily: 'monospace', height: 1.4)),
                 ),
               ),
+            ),
             const SizedBox(height: 16),
             Wrap(
               spacing: 10,
               runSpacing: 10,
               children: [
-                if (!_isDlna) TvButton(label: '重试播放', autofocus: true, primary: true, onPressed: () => _retry()),
+                TvButton(label: '重试播放', autofocus: true, primary: true, onPressed: () => _retry()),
                 if (!_isDlna && _plan?.method != 'Transcode') TvButton(label: '转码播放', onPressed: () => _retry(transcode: true)),
                 if (_server?.backupRoutes.isNotEmpty == true)
                   TvButton(
@@ -1210,16 +1381,19 @@ class _PlayerPageState extends State<PlayerPage> {
                       final v = await pickTv<String>(context, title: '切换线路', options: [('', '主线路', null), for (final b in routes) (b.id, b.alias, b.endpoint.display)]);
                       if (v != null) {
                         await app.switchRoute(_server!, v.isEmpty ? null : v);
-                        _server = app.servers.byId(_server!.id);
-                        if (_ownClient) _client?.close();
+                        final server = app.servers.byId(_server!.id);
+                        if (server == null) return _fail('找不到服务器');
+                        _server = server;
+                        await _reportStopped();
+                        if (!mounted) return;
+                        _client?.close();
                         _client = app.clientFor(_server!);
-                        _ownClient = true;
                         await _retry();
                       }
                       if (mounted) setState(() => _overlay = _Overlay.none);
                     },
                   ),
-                TvButton(label: '返回详情', autofocus: _isDlna, onPressed: () => context.pop()),
+                TvButton(label: '返回详情', onPressed: () => context.pop()),
               ],
             ),
           ],
@@ -1231,50 +1405,3 @@ class _PlayerPageState extends State<PlayerPage> {
 
 /// Options of a choice setting as (value, label) pairs.
 List<(Object, String)> settingIndexOptions(String key) => [for (final o in st.settingIndex[key]!.options) (o.value, o.label)];
-
-class _ErrorDetail extends StatefulWidget {
-  const _ErrorDetail({required this.text});
-  final String text;
-  @override
-  State<_ErrorDetail> createState() => _ErrorDetailState();
-}
-
-class _ErrorDetailState extends State<_ErrorDetail> {
-  final _scroll = ScrollController();
-
-  @override
-  void dispose() {
-    _scroll.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.pal;
-    return TvFocusable(
-      scale: 1,
-      onKey: (n, e) {
-        if (e is KeyUpEvent || !_scroll.hasClients) return KeyEventResult.ignored;
-        final k = e.logicalKey;
-        final d = k == LogicalKeyboardKey.arrowDown ? 60.0 : (k == LogicalKeyboardKey.arrowUp ? -60.0 : 0.0);
-        if (d == 0) return KeyEventResult.ignored;
-        final t = (_scroll.offset + d).clamp(0.0, _scroll.position.maxScrollExtent);
-        if (t == _scroll.offset) return KeyEventResult.ignored;
-        _scroll.jumpTo(t);
-        return KeyEventResult.handled;
-      },
-      builder: (c, f) => Container(
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          color: p.bg,
-          borderRadius: BorderRadius.circular(Tv.radius - 2),
-          border: Border.all(color: f ? p.focus : p.stroke, width: f ? 2 : 1),
-        ),
-        child: SingleChildScrollView(
-          controller: _scroll,
-          child: SelectableText(widget.text, style: context.type.caption?.copyWith(fontFamily: 'monospace', height: 1.4)),
-        ),
-      ),
-    );
-  }
-}

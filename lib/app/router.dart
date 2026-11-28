@@ -28,10 +28,16 @@ final rootNavigatorKey = GlobalKey<NavigatorState>();
 
 GoRouter buildRouter(AppState app, Services svc) => GoRouter(
   navigatorKey: rootNavigatorKey,
+  restorationScopeId: 'navigation',
   initialLocation: app.servers.active?.isLoggedIn == true ? '/home' : '/servers',
   routes: [
     ShellRoute(
-      builder: (context, state, child) => AppShell(app: app, svc: svc, location: state.uri.path, child: child),
+      restorationScopeId: 'browse',
+      pageBuilder: (context, state, child) => NoTransitionPage(
+        key: state.pageKey,
+        restorationId: 'tv-shell',
+        child: AppShell(app: app, svc: svc, location: state.uri.path, child: child),
+      ),
       routes: [
         GoRoute(
           path: '/servers',
@@ -47,19 +53,20 @@ GoRouter buildRouter(AppState app, Services svc) => GoRouter(
         ),
         GoRoute(
           path: '/home',
-          builder: (c, s) => HomePage(app: app, svc: svc, initialTab: s.uri.queryParameters['tab']),
+          builder: (c, s) => HomePage(key: ValueKey('${app.servers.activeId}|${s.uri}'), app: app, svc: svc, initialQuery: s.uri.queryParameters['q'], initialTab: s.uri.queryParameters['tab']),
         ),
         GoRoute(
           path: '/library/:id',
-          builder: (c, s) => LibraryPage(app: app, libraryId: s.pathParameters['id']!, title: s.uri.queryParameters['title'] ?? '', collection: false),
+          builder: (c, s) => LibraryPage(app: app, libraryId: s.pathParameters['id']!, title: s.uri.queryParameters['title'] ?? '', collection: false, serverId: s.uri.queryParameters['server']),
         ),
         GoRoute(
           path: '/collection/:id',
-          builder: (c, s) => LibraryPage(app: app, libraryId: s.pathParameters['id']!, title: s.uri.queryParameters['title'] ?? '', collection: true),
+          builder: (c, s) => LibraryPage(app: app, libraryId: s.pathParameters['id']!, title: s.uri.queryParameters['title'] ?? '', collection: true, serverId: s.uri.queryParameters['server']),
         ),
         GoRoute(
           path: '/person/:id',
-          builder: (c, s) => PersonPage(app: app, personId: s.pathParameters['id']!, name: s.uri.queryParameters['name'] ?? '', imageTag: s.uri.queryParameters['tag']),
+          builder: (c, s) =>
+              PersonPage(app: app, personId: s.pathParameters['id']!, name: s.uri.queryParameters['name'] ?? '', imageTag: s.uri.queryParameters['tag'], serverId: s.uri.queryParameters['server']),
         ),
         GoRoute(
           path: '/detail/:id',
@@ -123,6 +130,12 @@ GoRouter buildRouter(AppState app, Services svc) => GoRouter(
     GoRoute(
       path: '/player/:id',
       parentNavigatorKey: rootNavigatorKey,
+      redirect: (_, state) {
+        if (['dlna', 'url'].contains(state.pathParameters['id']) && svc.pushed(state.uri.queryParameters['t']) == null) {
+          return app.servers.active?.isLoggedIn == true ? '/home' : '/servers';
+        }
+        return null;
+      },
       builder: (c, s) => PlayerPage(
         key: ValueKey('player-${s.pathParameters['id']}-${s.uri.queryParameters['t']}'),
         app: app,
@@ -130,9 +143,10 @@ GoRouter buildRouter(AppState app, Services svc) => GoRouter(
         itemId: s.pathParameters['id']!,
         serverId: s.uri.queryParameters['server'],
         mediaSourceId: s.uri.queryParameters['source'],
+        entryId: s.uri.queryParameters['t'],
         startTicks: int.tryParse(s.uri.queryParameters['start'] ?? ''),
-        directUrl: s.uri.queryParameters['url'],
-        title: s.uri.queryParameters['title'],
+        directUrl: svc.pushed(s.uri.queryParameters['t'])?.url,
+        title: svc.pushed(s.uri.queryParameters['t'])?.title,
       ),
     ),
   ],
@@ -151,34 +165,40 @@ class AppShell extends StatefulWidget {
 }
 
 class _AppShellState extends State<AppShell> {
-  Timer? _clock;
-  DateTime _now = DateTime.now();
+  final _scope = FocusScopeNode(debugLabel: '浏览页面');
+  bool _focusCheckPending = false;
 
   @override
   void initState() {
     super.initState();
+    widget.app.settings.addListener(_onSettings);
     widget.app.toasts.addListener(_onToast);
-    _clock = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() => _now = DateTime.now());
-    });
+    FocusManager.instance.addListener(_checkFocus);
+    _checkFocus();
   }
 
   @override
   void didUpdateWidget(AppShell old) {
     super.didUpdateWidget(old);
     if (old.app != widget.app) {
+      old.app.settings.removeListener(_onSettings);
+      widget.app.settings.addListener(_onSettings);
       old.app.toasts.removeListener(_onToast);
       widget.app.toasts.addListener(_onToast);
     }
-    if (old.location != widget.location) _reseatFocus(widget.location, 4);
+    if (old.location != widget.location) _checkFocus();
   }
 
   @override
   void dispose() {
+    widget.app.settings.removeListener(_onSettings);
     widget.app.toasts.removeListener(_onToast);
-    _clock?.cancel();
+    FocusManager.instance.removeListener(_checkFocus);
+    _scope.dispose();
     super.dispose();
   }
+
+  void _onSettings() => setState(() {});
 
   void _onToast() {
     final t = widget.app.toasts.value;
@@ -194,19 +214,22 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
-  /// After a ShellRoute swap the new page's scope can hold focus with no focused
-  /// control; give autofocus a few frames, then pick the first traversable node.
-  void _reseatFocus(String location, int attempts) {
+  void _checkFocus() {
+    if (_focusCheckPending) return;
+    _focusCheckPending = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || widget.location != location) return;
-      final f = FocusManager.instance.primaryFocus;
-      final bare = f == null || f is FocusScopeNode || f.context == null;
-      if (!bare) return;
-      if (attempts > 0) return _reseatFocus(location, attempts - 1);
-      final scope = FocusScope.of(context);
-      final first = scope.traversalDescendants.where((n) => n.canRequestFocus && n.context != null && !n.skipTraversal).firstOrNull;
-      first?.requestFocus();
+      _focusCheckPending = false;
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      final focus = FocusManager.instance.primaryFocus;
+      if (focus != null && focus is! FocusScopeNode && focus.context != null) return;
+      for (final node in _scope.traversalDescendants) {
+        final c = node.context;
+        if (node is FocusScopeNode || c == null || node.skipTraversal || !node.canRequestFocus || ModalRoute.of(c)?.isCurrent != true) continue;
+        node.requestFocus();
+        break;
+      }
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   @override
@@ -215,54 +238,104 @@ class _AppShellState extends State<AppShell> {
     final clock = s.s('ui.clock');
     final speed = s.s('ui.netSpeed') == 'always';
     final p = context.pal;
+    final safe = Tv.overscan(context);
     return AppBackdrop(
-      child: Stack(
-        children: [
-          Positioned.fill(child: widget.child),
-          if (clock != 'off' || speed)
-            Positioned(
-              top: 14,
-              right: Tv.safeH,
-              child: IgnorePointer(
-                child: Row(
-                  children: [
-                    if (speed) NetSpeedLabel(svc: widget.svc),
-                    if (clock != 'off')
-                      Padding(
-                        padding: const EdgeInsets.only(left: 12),
-                        child: Text(
-                          DateFormat(clock == 'hms' ? 'HH:mm:ss' : 'HH:mm').format(_now),
-                          style: context.type.bodyStrong?.copyWith(color: p.text.withValues(alpha: .85), fontFeatures: const [FontFeature.tabularFigures()]),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: safe.left - Tv.safeH, vertical: safe.top - Tv.safeV),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              top: clock != 'off' || speed ? 26 : 0,
+              child: FocusScope(node: _scope, child: widget.child),
             ),
-          ValueListenableBuilder<int>(
-            valueListenable: widget.svc.console.sessionCount,
-            builder: (c, n, _) => n == 0
-                ? const SizedBox.shrink()
-                : Positioned(
-                    bottom: 12,
-                    right: Tv.safeH,
-                    child: IgnorePointer(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: p.surface.withValues(alpha: .9),
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(color: p.stroke),
-                        ),
-                        child: Text('手机已连接 $n', style: context.type.caption),
-                      ),
+            if (clock != 'off' || speed)
+              Align(
+                alignment: Alignment.topRight,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: Tv.safeV, right: Tv.safeH),
+                  child: IgnorePointer(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (speed && s.s('ui.netSpeedPos') == 'top_right') NetSpeedLabel(svc: widget.svc),
+                        if (clock != 'off')
+                          Padding(
+                            padding: const EdgeInsets.only(left: 10),
+                            child: _Clock(key: ValueKey(clock), seconds: clock == 'hms'),
+                          ),
+                      ],
                     ),
                   ),
-          ),
-        ],
+                ),
+              ),
+            if (speed && s.s('ui.netSpeedPos') != 'top_right')
+              Align(
+                alignment: s.s('ui.netSpeedPos') == 'top_center' ? Alignment.topCenter : Alignment.bottomRight,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: Tv.safeH, vertical: Tv.safeV),
+                  child: NetSpeedLabel(svc: widget.svc),
+                ),
+              ),
+            ValueListenableBuilder<int>(
+              valueListenable: widget.svc.console.sessionCount,
+              builder: (c, n, _) => n == 0
+                  ? const SizedBox.shrink()
+                  : Positioned(
+                      bottom: Tv.safeV,
+                      right: Tv.safeH,
+                      child: IgnorePointer(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: p.surface.withValues(alpha: .9),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: p.stroke),
+                          ),
+                          child: Text('手机已连接 $n', style: context.type.caption),
+                        ),
+                      ),
+                    ),
+            ),
+          ],
+        ),
       ),
     );
   }
+}
+
+class _Clock extends StatefulWidget {
+  const _Clock({required this.seconds, super.key});
+  final bool seconds;
+  @override
+  State<_Clock> createState() => _ClockState();
+}
+
+class _ClockState extends State<_Clock> {
+  Timer? _timer;
+  DateTime _now = DateTime.now();
+  void _schedule() {
+    final period = widget.seconds ? 1000 : 60000;
+    _timer = Timer(Duration(milliseconds: period - _now.millisecondsSinceEpoch % period), () {
+      setState(() => _now = DateTime.now());
+      _schedule();
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _schedule();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      Text(DateFormat(widget.seconds ? 'HH:mm:ss' : 'HH:mm').format(_now), style: context.type.bodyStrong?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]));
 }
 
 class NetSpeedLabel extends StatelessWidget {
@@ -280,15 +353,16 @@ class NetSpeedLabel extends StatelessWidget {
 
 /// Root widget.
 class ChaiChaiApp extends StatefulWidget {
-  const ChaiChaiApp({required this.app, required this.svc, super.key});
+  const ChaiChaiApp({required this.app, this.svc, super.key});
   final AppState app;
-  final Services svc;
+  final Services? svc;
   @override
   State<ChaiChaiApp> createState() => _ChaiChaiAppState();
 }
 
 class _ChaiChaiAppState extends State<ChaiChaiApp> {
-  late final GoRouter _router = buildRouter(widget.app, widget.svc);
+  late final Services _services = widget.svc ?? Services(widget.app);
+  late final GoRouter _router = buildRouter(widget.app, _services);
 
   @override
   void initState() {
@@ -296,7 +370,16 @@ class _ChaiChaiAppState extends State<ChaiChaiApp> {
     // Android starts in touch highlight mode, hiding focus rings until the first key.
     FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
     widget.app.addListener(_rebuild);
-    widget.svc.navigate = (loc) => _router.push(loc);
+    if (widget.svc == null) unawaited(_services.start());
+    _services.navigate = (loc) {
+      if (loc.startsWith('/home')) {
+        _router.go(loc);
+      } else if (loc.startsWith('/player/') && _router.state.uri.path.startsWith('/player/')) {
+        _router.pushReplacement(loc);
+      } else {
+        _router.push(loc);
+      }
+    };
   }
 
   void _rebuild() {
@@ -306,6 +389,8 @@ class _ChaiChaiAppState extends State<ChaiChaiApp> {
   @override
   void dispose() {
     widget.app.removeListener(_rebuild);
+    _services.navigate = null;
+    if (widget.svc == null) unawaited(_services.shutdown().whenComplete(widget.app.dispose));
     _router.dispose();
     super.dispose();
   }
@@ -318,6 +403,7 @@ class _ChaiChaiAppState extends State<ChaiChaiApp> {
       palette: p,
       cardLevel: s.i('theme.cardSize'),
       focusBorder: s.b('theme.focusBorder'),
+      resolutionStyle: s.s('ui.resolutionLabel'),
       // fluent_ui picks up an ancestor Material Theme instead of synthesising one, so
       // Material-based widgets inside the app share the FlexColorScheme theme.
       child: m.Theme(
@@ -330,6 +416,7 @@ class _ChaiChaiAppState extends State<ChaiChaiApp> {
           supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
           localizationsDelegates: FluentLocalizations.localizationsDelegates,
           routerConfig: _router,
+          restorationScopeId: 'chaichai',
           shortcuts: {
             ...WidgetsApp.defaultShortcuts,
             const SingleActivator(LogicalKeyboardKey.select): const ActivateIntent(),
@@ -339,6 +426,7 @@ class _ChaiChaiAppState extends State<ChaiChaiApp> {
             palette: p,
             cardLevel: s.i('theme.cardSize'),
             focusBorder: s.b('theme.focusBorder'),
+            resolutionStyle: s.s('ui.resolutionLabel'),
             child: MediaQuery(
               data: MediaQuery.of(context).copyWith(textScaler: TextScaler.noScaling),
               child: child!,
