@@ -4,6 +4,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
+import 'package:material_ui/material_ui.dart' as m;
 
 import '../features/aggregate/aggregate_page.dart';
 import '../features/detail/detail_page.dart';
@@ -317,26 +318,31 @@ class _ChaiChaiAppState extends State<ChaiChaiApp> {
       palette: p,
       cardLevel: s.i('theme.cardSize'),
       focusBorder: s.b('theme.focusBorder'),
-      child: FluentApp.router(
-        title: '柴柴TV',
-        debugShowCheckedModeBanner: false,
-        theme: buildFluentTheme(p),
-        locale: const Locale('zh', 'CN'),
-        supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
-        localizationsDelegates: FluentLocalizations.localizationsDelegates,
-        routerConfig: _router,
-        shortcuts: {
-          ...WidgetsApp.defaultShortcuts,
-          const SingleActivator(LogicalKeyboardKey.select): const ActivateIntent(),
-          const SingleActivator(LogicalKeyboardKey.gameButtonA): const ActivateIntent(),
-        },
-        builder: (context, child) => PaletteScope(
-          palette: p,
-          cardLevel: s.i('theme.cardSize'),
-          focusBorder: s.b('theme.focusBorder'),
-          child: MediaQuery(
-            data: MediaQuery.of(context).copyWith(textScaler: TextScaler.noScaling),
-            child: child!,
+      // fluent_ui picks up an ancestor Material Theme instead of synthesising one, so
+      // Material-based widgets inside the app share the FlexColorScheme theme.
+      child: m.Theme(
+        data: buildMaterialTheme(p),
+        child: FluentApp.router(
+          title: '柴柴TV',
+          debugShowCheckedModeBanner: false,
+          theme: buildFluentTheme(p),
+          locale: const Locale('zh', 'CN'),
+          supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
+          localizationsDelegates: FluentLocalizations.localizationsDelegates,
+          routerConfig: _router,
+          shortcuts: {
+            ...WidgetsApp.defaultShortcuts,
+            const SingleActivator(LogicalKeyboardKey.select): const ActivateIntent(),
+            const SingleActivator(LogicalKeyboardKey.gameButtonA): const ActivateIntent(),
+          },
+          builder: (context, child) => PaletteScope(
+            palette: p,
+            cardLevel: s.i('theme.cardSize'),
+            focusBorder: s.b('theme.focusBorder'),
+            child: MediaQuery(
+              data: MediaQuery.of(context).copyWith(textScaler: TextScaler.noScaling),
+              child: child!,
+            ),
           ),
         ),
       ),

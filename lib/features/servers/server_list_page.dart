@@ -144,7 +144,10 @@ class _ServerListPageState extends State<ServerListPage> {
         children: [
           Row(
             children: [
-              ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.asset('assets/brand/chaichai.png', width: 44, height: 44, filterQuality: FilterQuality.medium)),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.asset('assets/brand/chaichai.png', width: 44, height: 44, filterQuality: FilterQuality.medium),
+              ),
               const SizedBox(width: 12),
               Text('服务器', style: context.type.titleLarge),
               const SizedBox(width: 16),

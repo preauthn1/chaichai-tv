@@ -1,5 +1,7 @@
 import 'package:chinese_font_library/chinese_font_library.dart';
+import 'package:flex_color_scheme/flex_color_scheme.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:material_ui/material_ui.dart' as m;
 
 /// Appearance model matching the reference app (AppThemePreset / DarkThemeStyle /
 /// LightThemeBackgroundStyle / DarkThemeGlowPosition / AppCardSizeLevel 1..12, default 5).
@@ -51,6 +53,12 @@ enum GlowPosition {
 }
 
 /// Resolved palette used by every widget. Built from the appearance settings.
+///
+/// The upstream mood colours (background, gradient, surfaces, stroke, accent) are kept as
+/// the reference app defines them; everything derived from them (on-colours, text levels,
+/// error, the accent's tonal swatch and the Material sub-themes used by settings_ui and
+/// the text-field bridge) comes from one FlexColorScheme seeded by the accent, so every
+/// style gets matching contrast instead of hand-picked greys.
 class Palette {
   const Palette({
     required this.dark,
@@ -65,6 +73,7 @@ class Palette {
     required this.text,
     required this.textSecondary,
     required this.focus,
+    required this.flex,
   });
 
   final bool dark;
@@ -72,14 +81,89 @@ class Palette {
   final List<Color> gradient;
   final Alignment glow;
 
+  /// The FlexColorScheme this palette was derived from.
+  final FlexColorScheme flex;
+  m.ColorScheme get scheme => _schemes[flex] ??= flex.toScheme;
+  static final _schemes = Expando<m.ColorScheme>();
+  static final _cache = <String, Palette>{};
+
   static const danger = Color(0xFFFF6B6B);
   static const success = Color(0xFF5BC27A);
   static const warning = Color(0xFFF2C94C);
 
-  factory Palette.resolve({required ThemePreset preset, required DarkStyle darkStyle, required LightStyle lightStyle, required GlowPosition glow, bool accentFollowsTheme = true}) {
+  static double contrast(Color a, Color b) {
+    final l1 = a.computeLuminance(), l2 = b.computeLuminance();
+    return ((l1 > l2 ? l1 : l2) + .05) / ((l1 > l2 ? l2 : l1) + .05);
+  }
+
+  /// FlexColorScheme's on-colour for the kept accent when it is readable (4.5:1),
+  /// otherwise its darkest or lightest tone, whichever reads better.
+  static Color _onAccent(m.ColorScheme sc, Color accent) {
+    if (contrast(sc.onPrimary, accent) >= 4.5) return sc.onPrimary;
+    final dark = sc.brightness == Brightness.dark ? sc.surfaceContainerLowest : sc.onSurface;
+    final light = sc.brightness == Brightness.dark ? sc.onSurface : sc.surfaceContainerLowest;
+    final best = [dark, const Color(0xFF101010), light, const Color(0xFFFFFFFF)];
+    best.sort((a, b) => contrast(b, accent).compareTo(contrast(a, accent)));
+    return best.first;
+  }
+
+  static FlexColorScheme _flex({required bool dark, required Color accent, required Color bg, required Color surface}) {
+    const sub = FlexSubThemesData(
+      defaultRadius: Tv.radius,
+      inputDecoratorIsFilled: true,
+      inputDecoratorBorderType: FlexInputBorderType.outline,
+      inputDecoratorRadius: Tv.radius - 2,
+      inputDecoratorFocusedBorderWidth: 2,
+      inputDecoratorUnfocusedHasBorder: true,
+      switchSchemeColor: SchemeColor.primary,
+      sliderBaseSchemeColor: SchemeColor.primary,
+      interactionEffects: true,
+      blendOnLevel: 10,
+    );
+    // keepPrimary: the accent stays exactly the upstream colour; FlexTones.vivid gives
+    // the rest of the tonal palette enough chroma to read on a TV panel.
+    const keys = FlexKeyColors(useKeyColors: true, keepPrimary: true);
+    return dark
+        ? FlexColorScheme.dark(
+            primary: accent,
+            primaryLightRef: accent,
+            scaffoldBackground: bg,
+            surface: surface,
+            keyColors: keys,
+            tones: FlexTones.vivid(Brightness.dark),
+            surfaceMode: FlexSurfaceMode.highScaffoldLowSurface,
+            blendLevel: 12,
+            subThemesData: sub,
+            useMaterial3: true,
+          )
+        : FlexColorScheme.light(
+            primary: accent,
+
+            scaffoldBackground: bg,
+            keyColors: keys,
+            tones: FlexTones.vivid(Brightness.light),
+            surfaceMode: FlexSurfaceMode.highScaffoldLowSurface,
+            blendLevel: 6,
+            subThemesData: sub,
+            useMaterial3: true,
+          );
+  }
+
+  factory Palette.resolve({required ThemePreset preset, required DarkStyle darkStyle, required LightStyle lightStyle, required GlowPosition glow, bool accentFollowsTheme = true}) =>
+      _cache['${preset.name}|${darkStyle.key}|${lightStyle.key}|${glow.key}|$accentFollowsTheme'] ??= Palette._resolve(
+        preset: preset,
+        darkStyle: darkStyle,
+        lightStyle: lightStyle,
+        glow: glow,
+        accentFollowsTheme: accentFollowsTheme,
+      );
+
+  static Palette _resolve({required ThemePreset preset, required DarkStyle darkStyle, required LightStyle lightStyle, required GlowPosition glow, required bool accentFollowsTheme}) {
     const neutralAccent = Color(0xFF00A4DC); // Emby blue, used when accent does not follow theme.
     if (preset == ThemePreset.dark) {
       final accent = accentFollowsTheme ? darkStyle.accent : neutralAccent;
+      final f = _flex(dark: true, accent: accent, bg: darkStyle.bg, surface: darkStyle.surface);
+      final sc = f.toScheme;
       return Palette(
         dark: true,
         bg: darkStyle.bg,
@@ -89,29 +173,38 @@ class Palette {
         surfaceRaised: darkStyle.surfaceRaised,
         stroke: darkStyle.stroke,
         accent: accent,
-        onAccent: accent.computeLuminance() > 0.45 ? const Color(0xFF101010) : const Color(0xFFFFFFFF),
-        text: const Color(0xFFF2F4F7),
-        textSecondary: const Color(0xFFB1BAC7),
+        onAccent: _onAccent(sc, accent),
+        text: sc.onSurface,
+        textSecondary: sc.onSurfaceVariant,
         focus: const Color(0xFFFFFFFF),
+        flex: f,
       );
     }
     final accent = accentFollowsTheme ? lightStyle.accent : const Color(0xFF006C90);
+    final bg = lightStyle.gradient.first;
+    final f = _flex(dark: false, accent: accent, bg: bg, surface: const Color(0xFFFFFFFF));
+    final sc = f.toScheme;
     return Palette(
       dark: false,
-      bg: lightStyle.gradient.first,
+      bg: bg,
       gradient: lightStyle.gradient.sublist(1),
       glow: glow.alignment,
       surface: const Color(0xFFFFFFFF),
-      surfaceRaised: const Color(0xFFF1F4F8),
-      stroke: const Color(0xFFD3DAE4),
+      surfaceRaised: sc.surfaceContainerHigh,
+      stroke: sc.outlineVariant,
       accent: accent,
-      onAccent: const Color(0xFFFFFFFF),
-      text: const Color(0xFF111827),
-      textSecondary: const Color(0xFF4D5766),
-      focus: const Color(0xFF111827),
+      onAccent: _onAccent(sc, accent),
+      text: sc.onSurface,
+      textSecondary: sc.onSurfaceVariant,
+      focus: sc.onSurface,
+      flex: f,
     );
   }
 }
+
+/// Material theme for the parts that read `Theme.of` (fluent_ui's own Material ancestor,
+/// settings_ui), generated by FlexColorScheme from the same palette.
+m.ThemeData buildMaterialTheme(Palette p) => p.flex.toTheme.copyWith(scaffoldBackgroundColor: p.bg);
 
 /// 10-foot layout tokens for a 960×540 dp canvas (1920×1080 @2x).
 abstract final class Tv {
@@ -139,7 +232,10 @@ FluentThemeData buildFluentTheme(Palette p) {
     body: _cjk(16, FontWeight.w400, p.text, 1.4),
     caption: _cjk(14, FontWeight.w400, p.textSecondary, 1.35),
   );
-  final swatch = AccentColor.swatch({'darkest': p.accent, 'darker': p.accent, 'dark': p.accent, 'normal': p.accent, 'light': p.accent, 'lighter': p.accent, 'lightest': p.accent});
+  // Fluent's accent swatch, stepped with FlexColorScheme's colour extensions so hover,
+  // pressed and selected states of fluent controls stay in the accent's hue.
+  final a = p.accent;
+  final swatch = AccentColor.swatch({'darkest': a.darken(24), 'darker': a.darken(16), 'dark': a.darken(8), 'normal': a, 'light': a.lighten(8), 'lighter': a.lighten(16), 'lightest': a.lighten(24)});
   const pad = WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 18, vertical: 10));
   return FluentThemeData(
     brightness: p.dark ? Brightness.dark : Brightness.light,

@@ -45,7 +45,18 @@ class MaterialInputScope extends StatelessWidget {
     return m.Theme(
       data: m.ThemeData(
         brightness: p.dark ? Brightness.dark : Brightness.light,
-        colorScheme: p.dark ? m.ColorScheme.dark(primary: p.accent, surface: p.surfaceRaised) : m.ColorScheme.light(primary: p.accent, surface: p.surfaceRaised),
+        // Colours come from the palette's FlexColorScheme (material_ui types), copied into
+        // the SDK ColorScheme that tv_textfield expects.
+        colorScheme: (p.dark ? m.ColorScheme.dark : m.ColorScheme.light)(
+          primary: p.scheme.primary,
+          onPrimary: p.scheme.onPrimary,
+          secondary: p.scheme.secondary,
+          onSecondary: p.scheme.onSecondary,
+          error: p.scheme.error,
+          onError: p.scheme.onError,
+          surface: p.surfaceRaised,
+          onSurface: p.scheme.onSurface,
+        ),
         hintColor: p.textSecondary,
         textTheme: m.TextTheme(
           bodyLarge: TextStyle(color: p.text, fontSize: 16),
