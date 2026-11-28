@@ -80,11 +80,16 @@ jobs:
             APK=build/app/outputs/flutter-apk/app-$abi-release.apk
             test -s "$APK"
             INFO=$("$APKSIGNER" verify --verbose --print-certs "$APK")
-            CERT=$(printf '%s\n' "$INFO" | awk -F 'certificate SHA-256 digest: ' 'NF == 2 { print tolower($2) }' | head -n1)
+            CERT=$(printf '%s\n' "$INFO" | awk -F 'certificate SHA-256 digest: ' 'NF == 2 { print tolower($2); exit }')
+            echo "$abi signer=$CERT"
             test "$CERT" = "$(echo "$EXPECTED_CERT_SHA256" | tr 'A-F' 'a-f' | tr -d ': ')" || { echo "unexpected signing cert $CERT" >&2; exit 1; }
-            unzip -p "$APK" "lib/$abi/libmihomo.so" | sha256sum | grep -q "^$sha "
-            "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" | grep -qE 'LEANBACK_LAUNCHER'
-            "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" | grep -qE 'extractNativeLibs.*0xffffffff'
+            GOT=$(unzip -p "$APK" "lib/$abi/libmihomo.so" | sha256sum | cut -d' ' -f1)
+            echo "$abi libmihomo.so sha256=$GOT"
+            test "$GOT" = "$sha" || { echo "bundled mihomo hash mismatch for $abi (want $sha)" >&2; exit 1; }
+            MANI=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$APK")
+            printf '%s\n' "$MANI" | grep -E 'extractNativeLibs|LEANBACK|banner|package=' || true
+            case "$MANI" in *LEANBACK_LAUNCHER*) ;; *) echo "manifest lacks LEANBACK_LAUNCHER" >&2; exit 1;; esac
+            case "$MANI" in *extractNativeLibs*0xffffffff*) ;; *) echo "manifest lacks extractNativeLibs=true" >&2; exit 1;; esac
             cp "$APK" "build/delivery/ChaiChaiTV-${abi}-${GITHUB_SHA::10}.apk"
           done
           printf 'commit=%s\nrun=%s\nref=%s\ncert_sha256=%s\nmihomo=v1.19.34\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_REF" "$EXPECTED_CERT_SHA256" > build/provenance/BUILD_INFO.txt
