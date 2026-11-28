@@ -6,6 +6,7 @@ import 'package:chaichai_tv/app/app_state.dart';
 import 'package:chaichai_tv/app/redaction.dart';
 import 'package:chaichai_tv/app/router.dart';
 import 'package:chaichai_tv/app/ui/tv_widgets.dart';
+import 'package:chaichai_tv/app/theme.dart';
 import 'package:chaichai_tv/app/services.dart';
 import 'package:chaichai_tv/data/emby/emby_client.dart';
 import 'package:chaichai_tv/data/danmaku/danmaku_api.dart';
@@ -15,6 +16,7 @@ import 'package:chaichai_tv/data/store/memory_store.dart';
 import 'package:chaichai_tv/data/store/server_store.dart';
 import 'package:chaichai_tv/data/store/settings.dart';
 import 'package:chaichai_tv/features/library/library_page.dart';
+import 'package:chaichai_tv/features/detail/detail_page.dart';
 import 'package:chaichai_tv/features/player/playback.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/services.dart';
@@ -28,6 +30,12 @@ class _Media extends EmbyClient {
   _Media(ServerConfig server) : super(server: server, deviceId: 'tv', appVersion: '1');
   @override
   Future<PublicSystemInfo> publicInfo() async => PublicSystemInfo({});
+  @override
+  Future<MediaItem> item(String id) async => MediaItem({'Id': id, 'Name': '测试影片', 'Type': 'Movie'});
+  @override
+  Future<List<MediaItem>> similar(String id, {int limit = 16}) async => [];
+  @override
+  Future<List<MediaItem>> containingCollections(String id) async => [];
   Map<String, dynamic> playbackSource = {};
   final pages = <Completer<QueryResult>>[];
   @override
@@ -247,6 +255,55 @@ void main() {
       app.media.close();
     });
   }
+
+  testWidgets('detail regains its Play button after the player route was replaced for the next episode', (t) async {
+    final app = await _makeApp();
+    final svc = Services(app);
+    final shell = GlobalKey<NavigatorState>();
+    final root = GlobalKey<NavigatorState>();
+    final router = GoRouter(
+      navigatorKey: root,
+      observers: [svc.rootRoutes],
+      initialLocation: '/detail',
+      routes: [
+        ShellRoute(
+          navigatorKey: shell,
+          builder: (_, _, w) => w,
+          routes: [
+            GoRoute(
+              path: '/detail',
+              builder: (_, _) => DetailPage(app: app, svc: svc, itemId: 'a'),
+            ),
+          ],
+        ),
+        GoRoute(
+          path: '/player/:id',
+          builder: (_, state) => TvButton(label: '下一集', autofocus: true, onPressed: () {}),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await t.pumpWidget(
+      PaletteScope(
+        palette: app.palette,
+        cardLevel: 1,
+        focusBorder: true,
+        child: FluentApp.router(theme: buildFluentTheme(app.palette), routerConfig: router),
+      ),
+    );
+    await t.pumpAndSettle();
+    final launcher = FocusManager.instance.primaryFocus;
+    await t.sendKeyEvent(LogicalKeyboardKey.select);
+    await t.pumpAndSettle();
+    expect(find.text('下一集'), findsOneWidget);
+    router.pushReplacement('/player/b');
+    await t.pumpAndSettle();
+    router.pop();
+    await t.pumpAndSettle();
+    expect(find.text('播放'), findsOneWidget);
+    expect(FocusManager.instance.primaryFocus, same(launcher));
+    await t.pumpWidget(const SizedBox());
+  });
 
   testWidgets('the settings route restores and Back returns to the home root', (t) async {
     final app = await _makeApp();

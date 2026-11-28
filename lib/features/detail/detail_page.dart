@@ -27,7 +27,10 @@ class DetailPage extends StatefulWidget {
   State<DetailPage> createState() => _DetailPageState();
 }
 
-class _DetailPageState extends State<DetailPage> {
+class _DetailPageState extends State<DetailPage> with RouteAware {
+  ModalRoute<dynamic>? _shell;
+  FocusNode? _playLauncher;
+  bool _awaitingPlayer = false;
   MediaItem? _item;
   String? _error;
   List<MediaItem> _seasons = [], _episodes = [], _similar = [], _collections = [];
@@ -57,7 +60,32 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(Navigator.of(context).context);
+    if (route == _shell) return;
+    widget.svc.rootRoutes.unsubscribe(this);
+    _shell = route;
+    if (route != null) widget.svc.rootRoutes.subscribe(this, route);
+  }
+
+  @override
+  void didPopNext() {
+    if (!_awaitingPlayer) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_awaitingPlayer || _shell?.isCurrent != true || ModalRoute.of(context)?.isCurrent != true) return;
+      _awaitingPlayer = false;
+      final launcher = _playLauncher;
+      _playLauncher = null;
+      if (launcher?.context != null && launcher!.canRequestFocus) launcher.requestFocus();
+      _nextUp = null;
+      unawaited(_load());
+    });
+  }
+
+  @override
   void dispose() {
+    widget.svc.rootRoutes.unsubscribe(this);
     if (_ownClient) _client.close();
     super.dispose();
   }
@@ -128,15 +156,12 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
-  Future<void> _play(MediaItem target, {bool fromStart = false, String? sourceId}) async {
-    final launcher = FocusManager.instance.primaryFocus;
+  void _play(MediaItem target, {bool fromStart = false, String? sourceId}) {
+    _playLauncher = FocusManager.instance.primaryFocus;
+    _awaitingPlayer = true;
     final start = fromStart ? 0 : (target.userData?.playbackPositionTicks ?? 0);
     final src = sourceId ?? (target.id == _item?.id ? _source?.id : null);
-    await context.push('/player/${target.id}?server=${_server.id}&start=$start${src != null ? '&source=$src' : ''}&t=${DateTime.now().millisecondsSinceEpoch}');
-    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-    if (launcher?.context != null && launcher!.canRequestFocus) launcher.requestFocus();
-    _nextUp = null;
-    await _load();
+    context.push('/player/${target.id}?server=${_server.id}&start=$start${src != null ? '&source=$src' : ''}&t=${DateTime.now().millisecondsSinceEpoch}');
   }
 
   Future<void> _toggleFav() async {

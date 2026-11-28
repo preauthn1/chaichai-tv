@@ -513,7 +513,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     _leaving = true;
     if (_item != null && _progress >= 90) unawaited(_services.trakt.addHistory(_item!).catchError((_) {}));
     await _reportStopped();
-    if (mounted && _next != null && (explicitNext || app.settings.b('player.autoNext'))) {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    if (_next != null && (explicitNext || app.settings.b('player.autoNext'))) {
       final n = _next!;
       context.pushReplacement('/player/${n.id}?server=${_server!.id}&start=0&t=${DateTime.now().millisecondsSinceEpoch}');
     } else if (mounted) {
@@ -609,7 +610,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
 
   double get _progress => _dur.inMilliseconds == 0 ? 0 : (_pos.inMilliseconds / _dur.inMilliseconds * 100).clamp(0, 100);
 
-  Future<void> _reportStopped() async {
+  Future<void>? _stopping;
+  Future<void> _reportStopped() => _stopping ??= _finishSession().whenComplete(() {
+    _stopping = null;
+  });
+
+  Future<void> _finishSession() async {
     if (_stoppedReported || _client == null || _item == null || _plan == null) return;
     _stoppedReported = true;
     _report?.cancel();

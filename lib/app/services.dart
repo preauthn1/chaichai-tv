@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show RouteObserver, ModalRoute;
 
 import '../data/extra/assrt.dart';
 import '../data/extra/intro_outro.dart';
@@ -71,6 +72,7 @@ class Services {
   }
 
   final AppState app;
+  final rootRoutes = RouteObserver<ModalRoute<dynamic>>();
   final ConsoleServer console;
   final NetSpeedMonitor netSpeed;
   final MihomoService mihomo;

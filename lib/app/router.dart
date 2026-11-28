@@ -28,6 +28,7 @@ final rootNavigatorKey = GlobalKey<NavigatorState>();
 
 GoRouter buildRouter(AppState app, Services svc) => GoRouter(
   navigatorKey: rootNavigatorKey,
+  observers: [svc.rootRoutes],
   restorationScopeId: 'navigation',
   initialLocation: app.servers.active?.isLoggedIn == true ? '/home' : '/servers',
   routes: [
