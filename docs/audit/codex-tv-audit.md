@@ -149,8 +149,8 @@ No issues found! (ran in 2.9s)
 `flutter test --no-pub` 的末尾输出
 
 ```text
-00:07 +24: /root/work/chaichai-codex-audit/test/tv_audit_test.dart: actual settings rows activate on release, root picker Back returns to its row
-00:08 +25: /root/work/chaichai-codex-audit/test/tv_audit_test.dart: changing a filter during an outstanding page load keeps the new items
+00:07 +24: test/tv_audit_test.dart: actual settings rows activate on release, root picker Back returns to its row
+00:08 +25: test/tv_audit_test.dart: changing a filter during an outstanding page load keeps the new items
 00:08 +26: All tests passed!
 ```
 
