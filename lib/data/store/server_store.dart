@@ -76,6 +76,10 @@ class ServerStore extends ChangeNotifier {
   }
 
   Future<void> upsert(ServerConfig s) => _write(() async {
+    await _upsert(s);
+  });
+
+  Future<void> _upsert(ServerConfig s) async {
     await _persistSecrets(s);
     final i = _servers.indexWhere((e) => e.id == s.id);
     if (i < 0) {
@@ -85,7 +89,7 @@ class ServerStore extends ChangeNotifier {
     }
     _activeId ??= s.id;
     await _persist();
-  });
+  }
 
   Future<void> remove(String id) => _write(() async {
     await _secrets.delete('server.$id');
@@ -115,9 +119,17 @@ class ServerStore extends ChangeNotifier {
 
   List<Map<String, dynamic>> export({bool secrets = false}) => [for (final s in _servers) s.toJson(withSecrets: secrets)];
 
-  Future<void> import(List<dynamic> list) async {
-    for (final m in list.whereType<Map>()) {
-      await upsert(ServerConfig.fromJson(m.cast()));
+  Future<void> import(List<dynamic> list) => _write(() async {
+    for (final raw in list.whereType<Map>()) {
+      final data = raw.cast<String, dynamic>();
+      var server = ServerConfig.fromJson(data);
+      final existing = byId(server.id);
+      final sameAccount =
+          existing != null && existing.username == server.username && existing.primaryEndpoint.display == server.primaryEndpoint.display && existing.endpoint.display == server.endpoint.display;
+      if (sameAccount && !data.containsKey('password') && !data.containsKey('userId') && !data.containsKey('accessToken')) {
+        server = server.copyWith(password: existing.password, userId: existing.userId, accessToken: existing.accessToken, isVerified: existing.isVerified);
+      }
+      await _upsert(server);
     }
-  }
+  });
 }

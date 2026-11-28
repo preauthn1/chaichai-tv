@@ -126,6 +126,22 @@ void main() {
     expect(redactCredentials(msg), isNot(contains(value)));
   });
 
+  test('a metadata-only backup preserves an existing account only at its saved endpoint', () async {
+    final app = await _makeApp();
+    final metadata = app.servers.export().single;
+    final before = app.servers.active!.accessToken;
+    await app.servers.import([
+      {...metadata, 'alias': '客厅'},
+    ]);
+    expect(app.servers.active!.accessToken, before);
+    expect(app.servers.active!.isLoggedIn, true);
+    await app.servers.import([
+      {...metadata, 'host': 'replacement.invalid'},
+    ]);
+    expect(app.servers.active!.isLoggedIn, false);
+    expect(app.servers.active!.password, isEmpty);
+  });
+
   test('proxy and playback choices honor user scope and server capabilities', () async {
     final app = await _makeApp();
     await app.settings.set('net.mode', 'mihomo');
