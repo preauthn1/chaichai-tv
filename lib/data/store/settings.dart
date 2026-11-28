@@ -91,7 +91,7 @@ class SettingSection {
   final String id, title, icon;
 }
 
-/// Section ids double as TV routes (/settings/<id>) and console tabs.
+/// Section ids double as TV routes (`/settings/<id>`) and console tabs.
 const settingSections = <SettingSection>[
   SettingSection('appearance', '外观', 'color'),
   SettingSection('home', '首页与媒体库', 'home'),
@@ -363,7 +363,7 @@ final settingDefs = <SettingDef>[
   SettingDef(key: 'dm.scroll', section: 'danmaku', label: '滚动弹幕', kind: SettingKind.toggle, defaultValue: true),
   SettingDef(key: 'dm.colorful', section: 'danmaku', label: '彩色弹幕', kind: SettingKind.toggle, defaultValue: true),
   SettingDef(key: 'dm.density', section: 'danmaku', label: '密度上限', kind: SettingKind.number, defaultValue: 0, min: 0, max: 200, step: 10, unit: '条/10秒', help: '0 为不限'),
-  SettingDef(key: 'dm.offsetSec', section: 'danmaku', label: '弹幕延迟', kind: SettingKind.number, defaultValue: 0, min: -60, max: 60, step: 0.5, unit: '秒'),
+  SettingDef(key: 'dm.offsetSec', section: 'danmaku', label: '弹幕延迟', kind: SettingKind.number, defaultValue: 0.0, min: -60, max: 60, step: 0.5, unit: '秒'),
   SettingDef(key: 'dm.chConvert', section: 'danmaku', label: '简繁转换', kind: SettingKind.choice, defaultValue: 0, options: _opts([(0, '不转换'), (1, '转简体'), (2, '转繁体')])),
   SettingDef(key: 'dm.blockWords', section: 'danmaku', label: '屏蔽词', kind: SettingKind.text, defaultValue: '', multiline: true, help: '每行一个，支持 /正则/'),
   SettingDef(key: 'dm.dandanAppId', section: 'danmaku', label: '弹弹play AppId', kind: SettingKind.text, defaultValue: '', help: '使用官方 api.dandanplay.net 时需要'),
@@ -470,7 +470,25 @@ class Settings extends ChangeNotifier {
     for (final d in settingDefs.where((d) => d.kind == SettingKind.secret)) {
       s._secretCache[d.key] = await secrets.read('s.${d.key}') ?? '';
     }
+    for (final key in ['mihomo.sub', 'mihomo.yaml', 'b.trakt.token']) {
+      final legacy = s._prefs.getString(key);
+      final stored = await secrets.read(key);
+      if (stored == null && legacy != null) await secrets.write(key, legacy);
+      s._secretCache[key] = stored ?? legacy;
+      if (legacy != null) await s._prefs.remove(key);
+    }
     return s;
+  }
+
+  String? privateValue(String key) => _secretCache[key] as String?;
+
+  Future<void> setPrivateValue(String key, String? value) async {
+    if (value == null) {
+      await _secrets.delete(key);
+    } else {
+      await _secrets.write(key, value);
+    }
+    _secretCache[key] = value;
   }
 
   SharedPreferences get prefs => _prefs;

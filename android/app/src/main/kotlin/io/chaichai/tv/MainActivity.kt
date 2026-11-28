@@ -35,7 +35,7 @@ import org.yaml.snakeyaml.representer.Representer
  * from writable app storage) and its SHA-256 is pinned and checked before every run.
  * Any user YAML is parsed with SafeConstructor and its inbound surface is replaced:
  * one loopback-only, password-protected mixed port; no other ports/listeners; no TUN,
- * eBPF, iptables, DNS listener or allow-lan; loopback controller with a random secret.
+ * eBPF, iptables, DNS listener or allow-lan; private Unix control socket.
  * This makes the proxy usable only by this app's own HTTP clients. No VpnService and
  * no system proxy are ever touched.
  */
@@ -70,17 +70,9 @@ class MainActivity : FlutterActivity() {
                 "start" -> worker.execute { respond(result) { start(call) } }
                 "stop" -> worker.execute { respond(result) { stopCore(); mapOf("running" to false) } }
                 "validate" -> worker.execute { respond(result) { validate(call) } }
-                "log" -> worker.execute { respond(result) { mapOf("log" to coreLogTail()) } }
                 else -> result.notImplemented()
             }
         }
-    }
-
-    private fun coreLogTail(): String {
-        val f = File(root(), "core.log")
-        if (!f.isFile) return ""
-        val t = f.readText()
-        return t.takeLast(6000)
     }
 
     /** DNS servers of the active network. Android has no /etc/resolv.conf, so mihomo cannot
@@ -95,7 +87,7 @@ class MainActivity : FlutterActivity() {
 
     private fun installApk(path: String) {
         val f = File(path)
-        require(f.isFile && f.canonicalPath.startsWith(cacheDir.canonicalPath)) { "安装包不存在" }
+        require(f.isFile && f.canonicalFile == File(cacheDir, "updates/update.apk").canonicalFile) { "安装包不存在" }
         val uri = FileProvider.getUriForFile(this, "$packageName.update", f)
         val i = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
@@ -174,7 +166,7 @@ class MainActivity : FlutterActivity() {
 
     /** Parses user YAML safely and rewrites every inbound field to the app-only boundary. */
     @Suppress("UNCHECKED_CAST")
-    private fun enforce(yaml: String, mixedPort: Int, ctlPort: Int, secret: String, user: String, pass: String): String {
+    private fun enforce(yaml: String, mixedPort: Int, controller: File, secret: String, user: String, pass: String): String {
         require(yaml.length <= 1024 * 1024) { "配置超过 1 MiB" }
         val opts = LoaderOptions().apply {
             isAllowDuplicateKeys = false
@@ -184,9 +176,12 @@ class MainActivity : FlutterActivity() {
         }
         val doc = try { Yaml(SafeConstructor(opts)).load<Any?>(yaml) } catch (_: Exception) { error("YAML 格式不正确、含重复键或超出解析限制") }
         require(doc is Map<*, *> && doc.keys.all { it is String }) { "配置根节点必须为 YAML 映射" }
-        val m = LinkedHashMap(doc as Map<String, Any?>)
-        for (k in listOf("port", "socks-port", "redir-port", "tproxy-port", "external-controller-tls", "external-controller-unix",
-            "external-controller-pipe", "external-ui", "external-ui-url", "external-ui-name", "interface-name", "routing-mark")) m.remove(k)
+        // Keep outbound policy only. Newly introduced core inbounds must stay opt-in here.
+        val outbound = setOf("mode", "ipv6", "log-level", "geo-auto-update", "geodata-mode",
+            "geox-url", "proxies", "proxy-groups", "proxy-providers", "rule-providers", "rules",
+            "sub-rules", "hosts", "profile", "sniffer", "unified-delay", "tcp-concurrent",
+            "global-client-fingerprint", "keep-alive-interval", "keep-alive-idle")
+        val m = LinkedHashMap((doc as Map<String, Any?>).filterKeys { it in outbound })
         m["mixed-port"] = mixedPort
         m["bind-address"] = "127.0.0.1"
         m["allow-lan"] = false
@@ -194,22 +189,14 @@ class MainActivity : FlutterActivity() {
         m["authentication"] = listOf("$user:$pass")
         m["skip-auth-prefixes"] = emptyList<Any>()
         m["lan-allowed-ips"] = listOf("127.0.0.1/32")
-        m["external-controller"] = "127.0.0.1:$ctlPort"
+        m["external-controller-unix"] = controller.absolutePath
         m["secret"] = secret
         m["tun"] = mapOf("enable" to false)
-        m.remove("ebpf"); m.remove("iptables"); m.remove("tproxy"); m.remove("redir")
         // DNS: never a listener; always enabled with explicit IP nameservers, because the core
         // runs without /etc/resolv.conf on Android (system resolver unusable).
-        val dns = (m["dns"] as? Map<String, Any?>)?.let { LinkedHashMap(it) } ?: LinkedHashMap()
-        dns.remove("listen")
-        dns["enable"] = true
         val ips = (systemDns() + listOf("223.5.5.5", "119.29.29.29", "1.1.1.1")).distinct()
-        fun hasList(k: String) = (dns[k] as? List<*>)?.isNotEmpty() == true
-        if (!hasList("default-nameserver")) dns["default-nameserver"] = ips
-        if (!hasList("nameserver")) dns["nameserver"] = ips
-        if (!hasList("proxy-server-nameserver")) dns["proxy-server-nameserver"] = ips
-        if (dns["ipv6"] == null) dns["ipv6"] = false
-        m["dns"] = dns
+        m["dns"] = mapOf("enable" to true, "ipv6" to false, "default-nameserver" to ips,
+            "nameserver" to ips, "proxy-server-nameserver" to ips)
         val dump = DumperOptions().apply { defaultFlowStyle = DumperOptions.FlowStyle.BLOCK; isAllowUnicode = true; width = 4096 }
         return Yaml(Representer(dump), dump).dump(m)
     }
@@ -218,16 +205,18 @@ class MainActivity : FlutterActivity() {
         val yaml = call.argument<String>("yaml") ?: error("yaml required")
         val c = verifiedCore()
         val f = File(root(), "candidate.yaml")
-        f.writeText(enforce(yaml, freePort(), freePort(), "validate", "u", "p"))
+        f.writeText(enforce(yaml, freePort(), File(root(), "validate.sock"), "validate", "u", "p"))
         val r = run(c, listOf("-d", root().absolutePath, "-t", "-f", f.absolutePath), 60_000)
         f.delete()
-        return mapOf("ok" to (r.exit == 0), "output" to r.output.take(8000))
+        return mapOf("ok" to (r.exit == 0), "output" to if (r.exit == 0) "校验通过" else "配置无效")
     }
 
     @Synchronized
     private fun stopCore() {
         core?.let { if (Build.VERSION.SDK_INT >= 26) it.destroyForcibly() else it.destroy() }
         core = null
+        File(root(), "config.yaml").delete()
+        File(root(), "core.log").delete()
     }
 
     @Synchronized
@@ -240,14 +229,15 @@ class MainActivity : FlutterActivity() {
         stopCore()
         val version = run(c, listOf("-v"), 10_000).output.trim().lineSequence().firstOrNull()
         val mixed = freePort()
-        val ctl = freePort()
+        val ctl = File(root(), "controller.sock").also { it.delete() }
         val cfg = File(root(), "config.yaml")
         val tmp = File(root(), "config.tmp")
         tmp.writeText(enforce(yaml, mixed, ctl, secret, user, pass))
         val check = run(c, listOf("-d", root().absolutePath, "-t", "-f", tmp.absolutePath), 60_000)
-        if (check.exit != 0) { tmp.delete(); return mapOf("running" to false, "output" to check.output.take(8000), "version" to version) }
+        if (check.exit != 0) { tmp.delete(); return mapOf("running" to false, "output" to "配置无效", "version" to version) }
         Os.rename(tmp.absolutePath, cfg.absolutePath)
-        val log = File(root(), "core.log")
+        val log = File("/dev/null")
+        File(root(), "core.log").delete()
         val p = ProcessBuilder(listOf(c.absolutePath, "-d", root().absolutePath, "-f", cfg.absolutePath))
             .directory(root()).redirectErrorStream(true).redirectOutput(log).start()
         core = p
@@ -255,13 +245,13 @@ class MainActivity : FlutterActivity() {
         val alive = try { p.exitValue(); false } catch (_: IllegalThreadStateException) { true }
         if (!alive) {
             core = null
-            return mapOf("running" to false, "output" to log.readText().takeLast(4000), "version" to version)
+            return mapOf("running" to false, "output" to "核心提前退出", "version" to version)
         }
-        return mapOf("running" to true, "mixedPort" to mixed, "controllerPort" to ctl, "version" to version, "abi" to abi())
+        return mapOf("running" to true, "mixedPort" to mixed, "controllerPath" to ctl.absolutePath, "version" to version, "abi" to abi())
     }
 
     override fun onDestroy() {
-        stopCore()
+        worker.execute { stopCore() }
         worker.shutdown()
         super.onDestroy()
     }

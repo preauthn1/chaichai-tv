@@ -12,6 +12,7 @@ import '../data/store/memory_store.dart';
 import '../data/store/server_store.dart';
 import '../data/store/settings.dart';
 import 'theme.dart';
+import 'redaction.dart';
 
 /// Transient on-screen message (shown by the shell as an InfoBar).
 class Toast {
@@ -45,6 +46,7 @@ class AppState extends ChangeNotifier {
   final toasts = ValueNotifier<Toast?>(null);
   EmbyClient? _client;
   String? _clientKey;
+  StreamSubscription<ServerConfig>? _unauthorized;
   bool _disposed = false;
 
   static Future<AppState> create({SecretBox? secrets}) async {
@@ -58,12 +60,12 @@ class AppState extends ChangeNotifier {
     } catch (_) {}
     settings.addListener(s._onSettings);
     store.addListener(s._onServers);
-    EmbyClient.unauthorized.listen(s._onUnauthorized);
+    s._unauthorized = EmbyClient.unauthorized.listen(s._onUnauthorized);
     return s;
   }
 
   void _onSettings() {
-    _dropClient();
+    if (_keyFor(servers.active) != _clientKey) _dropClient();
     _notify();
   }
 
@@ -77,7 +79,7 @@ class AppState extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  void toast(String msg, {bool error = false}) => toasts.value = Toast(msg, error: error);
+  void toast(String msg, {bool error = false}) => toasts.value = Toast(redactCredentials(msg), error: error);
 
   // ---------- appearance ----------
   Palette get palette => Palette.resolve(
@@ -98,7 +100,7 @@ class AppState extends ChangeNotifier {
     if (mode == 'mihomo') return _mihomoProxy;
     if (mode == 'proxy') {
       final host = settings.s('proxy.host').trim();
-      if (host.isEmpty) return null;
+      if (host.isEmpty) return OutboundProxy.unavailable;
       if (settings.s('proxy.protocol') == 'socks5') {
         // dart:io only speaks HTTP CONNECT; SOCKS5 upstreams are bridged by the local
         // mihomo core (which converts to a loopback HTTP listener).
@@ -112,13 +114,16 @@ class AppState extends ChangeNotifier {
 
   OutboundProxy? get _mihomoProxy {
     final p = mihomo?.httpPort;
-    return p == null ? null : OutboundProxy(scheme: 'http', host: '127.0.0.1', port: p, username: mihomo!.proxyUser, password: mihomo!.proxyPass);
+    return p == null ? OutboundProxy.unavailable : OutboundProxy(scheme: 'http', host: '127.0.0.1', port: p, username: mihomo!.proxyUser, password: mihomo!.proxyPass);
   }
+
+  OutboundProxy? proxyForHost(String host, {required bool media}) => _bypass(host) ? null : proxyFor(media: media);
 
   bool _bypass(String host) {
     if (!settings.b('proxy.bypassLan')) return false;
     final h = host.toLowerCase();
-    if (h == 'localhost' || h.endsWith('.local') || h.endsWith('.lan')) return true;
+    if (h == '::1' || h == 'localhost' || h.endsWith('.local') || h.endsWith('.lan')) return true;
+    if (h.contains(':') && (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:'))) return true;
     final p = h.split('.').map(int.tryParse).toList();
     if (p.length != 4 || p.any((e) => e == null)) return false;
     final a = p[0]!, b = p[1]!;
@@ -158,7 +163,18 @@ class AppState extends ChangeNotifier {
   Future<ServerConfig> login(ServerConfig s) async {
     final c = clientFor(s.copyWith(clearSession: true));
     try {
-      final info = await c.publicInfo();
+      PublicSystemInfo info;
+      try {
+        info = await c.publicInfo();
+      } on EmbyException catch (e) {
+        if (c.type != ServerType.emby || e.status != 404) rethrow;
+        final probe = clientFor(s.copyWith(clearSession: true, serverType: ServerType.jellyfin));
+        try {
+          info = await probe.publicInfo();
+        } finally {
+          probe.close();
+        }
+      }
       final type = info.isJellyfin ? ServerType.jellyfin : ServerType.emby;
       final typed = EmbyClient(
         server: s.copyWith(clearSession: true, serverType: type),
@@ -259,6 +275,8 @@ class AppState extends ChangeNotifier {
     _dropClient();
     settings.removeListener(_onSettings);
     servers.removeListener(_onServers);
+    _unauthorized?.cancel();
+    toasts.dispose();
     super.dispose();
   }
 }

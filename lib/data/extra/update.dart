@@ -52,7 +52,7 @@ class UpdateService {
         abi = await systemChannel.invokeMethod<String>('abi') ?? abi;
       } catch (_) {}
       final assets = ((rel['assets'] as List?) ?? const []).whereType<Map>().where((a) => '${a['name']}'.endsWith('.apk')).toList();
-      final asset = assets.where((a) => '${a['name']}'.contains(abi)).firstOrNull ?? assets.where((a) => '${a['name']}'.contains('universal')).firstOrNull ?? assets.firstOrNull;
+      final asset = assets.where((a) => '${a['name']}'.contains(abi)).firstOrNull ?? assets.where((a) => '${a['name']}'.contains('universal')).firstOrNull;
       return available.value = UpdateInfo(tag, '${rel['body'] ?? ''}', asset?['browser_download_url'] as String?, (asset?['size'] as num?)?.toInt() ?? 0, '${rel['html_url']}');
     } finally {
       d.close(force: true);
@@ -61,14 +61,16 @@ class UpdateService {
 
   Future<void> downloadAndInstall(UpdateInfo u) async {
     if (u.apkUrl == null) throw Exception('此版本没有适用的 APK');
-    final dir = await getTemporaryDirectory();
-    final f = File('${dir.path}/update-${u.version}.apk');
-    final d = buildDio(trustAll: false, proxy: app.proxyFor(media: false), receive: const Duration(minutes: 10));
+    if (_dl != null) return;
     final token = CancelToken();
     _dl = CancelableDownload(token);
+    final d = buildDio(trustAll: false, proxy: app.proxyFor(media: false), receive: const Duration(minutes: 10));
     try {
+      final dir = Directory('${(await getTemporaryDirectory()).path}/updates');
+      await dir.create(recursive: true);
+      final f = File('${dir.path}/update.apk');
       progress.value = 0;
-      await d.download(u.apkUrl!, f.path, cancelToken: token, onReceiveProgress: (a, b) => progress.value = b > 0 ? a / b : null);
+      await d.download(u.apkUrl!, f.path, options: Options(validateStatus: (status) => status == 200), cancelToken: token, onReceiveProgress: (a, b) => progress.value = b > 0 ? a / b : 0);
       progress.value = 1;
       await systemChannel.invokeMethod('installApk', {'path': f.path});
     } finally {

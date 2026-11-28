@@ -5,6 +5,7 @@ import 'package:pad/pad.dart';
 
 import '../../app/app_state.dart';
 import '../../app/services.dart';
+import '../../app/redaction.dart';
 import '../../app/theme.dart';
 import '../../app/ui/tv_widgets.dart';
 import '../../data/emby/server_config.dart';
@@ -86,7 +87,7 @@ class _ServerEditPageState extends State<ServerEditPage> {
       enableStrmDirectPlay: _strm,
       backupRoutes: _routes,
       activeBackupRouteId: _routes.any((r) => r.id == base.activeBackupRouteId) ? base.activeBackupRouteId : null,
-      clearSession: _orig != null && (_orig.host != e.host || _orig.port != e.port || _orig.username != _user.text.trim() || _orig.password != _pass.text),
+      clearSession: _orig != null && (_orig.primaryEndpoint.display != e.display || _orig.username != _user.text.trim() || _orig.password != _pass.text),
     );
   }
 
@@ -100,10 +101,11 @@ class _ServerEditPageState extends State<ServerEditPage> {
     });
     try {
       final next = await widget.app.login(s);
+      if (!mounted) return;
       await widget.app.switchServer(next.id);
       if (mounted) context.go('/home');
     } catch (e) {
-      setState(() => _error = '验证失败：$e');
+      if (mounted) setState(() => _error = redactCredentials('验证失败：$e'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }

@@ -16,7 +16,18 @@ class TraktService {
   String get clientId => app.settings.s('trakt.clientId').trim();
   String get clientSecret => app.settings.s('trakt.clientSecret').trim();
 
-  Map<String, dynamic>? get _token => (app.settings.blob<Map>('trakt.token'))?.cast();
+  Map<String, dynamic>? get _token {
+    final raw = app.settings.privateValue('b.trakt.token');
+    if (raw == null) return null;
+    try {
+      return jsonDecode(raw) as Map<String, dynamic>;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Future<void> _save(Map<String, dynamic>? token) =>
+      app.settings.setPrivateValue('b.trakt.token', token == null ? null : jsonEncode(token));
   String? get accessToken => _token?['access_token'] as String?;
   String? get username => _token?['username'] as String?;
 
@@ -60,6 +71,7 @@ class TraktService {
     while (DateTime.now().isBefore(deadline)) {
       if (cancelled?.call() == true) return false;
       await Future<void>.delayed(Duration(seconds: intervalSec.clamp(2, 30)));
+      if (cancelled?.call() == true) return false;
       final d = _dio();
       try {
         final r = await d.post('oauth/device/token', data: {'code': deviceCode, 'client_id': clientId, 'client_secret': clientSecret});
@@ -67,10 +79,10 @@ class TraktService {
         if (code == 200) {
           final t = (r.data as Map).cast<String, dynamic>();
           t['obtained_at'] = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-          await app.settings.setBlob('trakt.token', t);
+          await _save(t);
           try {
             final me = await _call('GET', 'users/settings');
-            await app.settings.setBlob('trakt.token', {...t, 'username': (me['user'] as Map?)?['username']});
+            await _save({...t, 'username': (me['user'] as Map?)?['username']});
           } catch (_) {}
           return true;
         }
@@ -84,7 +96,7 @@ class TraktService {
     return false;
   }
 
-  Future<void> logout() => app.settings.setBlob('trakt.token', null);
+  Future<void> logout() => _save(null);
 
   Future<void> _refreshIfNeeded() async {
     final t = _token;
@@ -101,7 +113,7 @@ class TraktService {
         final n = (r.data as Map).cast<String, dynamic>();
         n['obtained_at'] = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         n['username'] = t['username'];
-        await app.settings.setBlob('trakt.token', n);
+        await _save(n);
       }
     } finally {
       d.close(force: true);
@@ -129,11 +141,12 @@ class TraktService {
     }
     if (i.isEpisode) {
       final ids = _ids(i);
-      if (ids != null)
+      if (ids != null) {
         return {
           'episode': {'ids': ids},
           'progress': progress,
         };
+      }
       return null;
     }
     return null;

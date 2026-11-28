@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 
+import '../../app/redaction.dart';
 import 'models.dart';
 import 'server_config.dart';
 
@@ -23,12 +24,16 @@ class OutboundProxy {
 
   /// dart:io's findProxy only speaks HTTP CONNECT; SOCKS5 is bridged by the app-local
   /// mihomo listener (see MihomoService), so here we only expose HTTP proxies.
-  String get pac => 'PROXY $host:$port';
+  static const unavailable = OutboundProxy(scheme: 'http', host: '127.0.0.1', port: 0);
+  String get pac {
+    if (port == 0) throw StateError('所选代理未就绪，请先启动代理再重试');
+    return 'PROXY $host:$port';
+  }
   String get url => '$scheme://${username != null ? '${Uri.encodeComponent(username!)}:${Uri.encodeComponent(password ?? '')}@' : ''}$host:$port';
 }
 
 class EmbyException implements Exception {
-  EmbyException(this.message, {this.status, this.url});
+  EmbyException(String text, {this.status, this.url}) : message = redactCredentials(text);
   final String message;
   final int? status;
   final String? url;
@@ -41,7 +46,7 @@ class EmbyException implements Exception {
 String embyAuthHeader({String token = '', required String deviceId, required String version}) =>
     'MediaBrowser ${token.isNotEmpty ? 'Token="$token", ' : ''}Client="$appClientName", Device="$appDeviceName", DeviceId="$deviceId", Version="$version"';
 
-/// Root URL for API calls: "<base>/emby/" for Emby unless the base already ends with /emby.
+/// Root URL for API calls: `<base>/emby/` for Emby unless the base already ends with /emby.
 String apiBaseUrl(String baseUrl, ServerType type) {
   final b = '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/';
   if (type == ServerType.jellyfin) return b;
@@ -52,11 +57,11 @@ String apiBaseUrl(String baseUrl, ServerType type) {
 
 String tokenParam(ServerType t) => t == ServerType.jellyfin ? 'ApiKey' : 'api_key';
 
-HttpClient _httpClient({required bool trustAll, OutboundProxy? proxy, Duration connect = const Duration(seconds: 15)}) {
+HttpClient appHttpClient({required bool trustAll, OutboundProxy? proxy, Duration connect = const Duration(seconds: 15)}) {
   final c = HttpClient()..connectionTimeout = connect;
+  c.findProxy = (_) => proxy?.pac ?? 'DIRECT';
   if (trustAll) c.badCertificateCallback = (_, _, _) => true;
   if (proxy != null) {
-    c.findProxy = (_) => proxy.pac;
     if (proxy.username != null) {
       c.addProxyCredentials(proxy.host, proxy.port, '', HttpClientBasicCredentials(proxy.username!, proxy.password ?? ''));
     }
@@ -76,7 +81,7 @@ Dio buildDio({required bool trustAll, OutboundProxy? proxy, String? baseUrl, Dur
     ),
   );
   dio.httpClientAdapter = IOHttpClientAdapter(
-    createHttpClient: () => _httpClient(trustAll: trustAll, proxy: proxy),
+    createHttpClient: () => appHttpClient(trustAll: trustAll, proxy: proxy),
   );
   return dio;
 }
@@ -107,10 +112,8 @@ class EmbyClient {
     _dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (o, h) {
-          o.headers['X-Emby-Authorization'] = authorization;
-          o.headers['Authorization'] = authorization;
-          if (token.isNotEmpty) o.headers['X-Emby-Token'] = token;
-          o.headers['User-Agent'] = userAgent;
+          o.followRedirects = false;
+          o.headers.addAll(mediaHeaders);
           o.headers['Accept'] = 'application/json';
           h.next(o);
         },
@@ -133,7 +136,11 @@ class EmbyClient {
   String get apiBase => apiBaseUrl(baseUrl, type);
   String get userAgent => '$appClientName/$appVersion';
   String get authorization => embyAuthHeader(token: token, deviceId: deviceId, version: appVersion);
-  Map<String, String> get mediaHeaders => {'User-Agent': userAgent, if (token.isNotEmpty) 'X-Emby-Token': token, 'X-Emby-Authorization': authorization};
+  Map<String, String> get mediaHeaders => {
+    'User-Agent': userAgent,
+    if (type == ServerType.jellyfin) 'Authorization': authorization
+    else ...{'X-Emby-Authorization': authorization, if (token.isNotEmpty) 'X-Emby-Token': token},
+  };
 
   void close() => _dio.close(force: true);
 
@@ -159,10 +166,10 @@ class EmbyClient {
     }
     final s = r.statusCode ?? 0;
     if (s == 401) {
-      _unauthorized.add(server);
+      if (server.isLoggedIn) _unauthorized.add(server);
       throw EmbyException('登录已失效，请重新登录', status: s, url: '$apiBase$path');
     }
-    if (s >= 400) throw EmbyException('服务器返回 $s', status: s, url: '$apiBase$path');
+    if (s < 200 || s >= 300) throw EmbyException('服务器返回 $s', status: s, url: '$apiBase$path');
     return r.data;
   }
 
@@ -368,7 +375,7 @@ class EmbyClient {
   // ---- URLs ----
   String imageUrl(String itemId, String type, {String? tag, int? maxWidth}) {
     final q = <String>[
-      if (tag != null) 'tag=$tag',
+      if (tag != null) 'tag=${Uri.encodeQueryComponent(tag)}',
       if (maxWidth != null) 'maxWidth=$maxWidth',
       if (type == 'Logo') 'Format=png' else ...['Format=jpg', 'Quality=90'],
     ];
@@ -376,14 +383,14 @@ class EmbyClient {
   }
 
   String streamUrl(String itemId, String mediaSourceId, String container, {int startTicks = 0}) {
-    final q = [if (token.isNotEmpty) '${tokenParam(type)}=$token', 'Static=true', 'MediaSourceId=$mediaSourceId', 'DeviceId=$deviceId', if (startTicks > 0) 'StartTimeTicks=$startTicks'];
+    final q = [if (token.isNotEmpty) '${tokenParam(type)}=${Uri.encodeQueryComponent(token)}', 'Static=true', 'MediaSourceId=${Uri.encodeQueryComponent(mediaSourceId)}', 'DeviceId=${Uri.encodeQueryComponent(deviceId)}', if (startTicks > 0) 'StartTimeTicks=$startTicks'];
     return '${apiBase}videos/$itemId/stream.$container?${q.join('&')}';
   }
 
   String transcodeUrl(String itemId, String mediaSourceId, {int startTicks = 0, int? bitrate, int? maxWidth, int? maxHeight, int? audioIndex, int? subtitleIndex, String? playSessionId}) {
     final q = [
-      'MediaSourceId=$mediaSourceId',
-      'DeviceId=$deviceId',
+      'MediaSourceId=${Uri.encodeQueryComponent(mediaSourceId)}',
+      'DeviceId=${Uri.encodeQueryComponent(deviceId)}',
       'Container=ts',
       if (startTicks > 0) 'StartTimeTicks=$startTicks',
       if ((bitrate ?? 0) > 0) 'VideoBitRate=$bitrate',
@@ -391,26 +398,44 @@ class EmbyClient {
       if ((maxHeight ?? 0) > 0) 'MaxHeight=$maxHeight',
       if (audioIndex != null) 'AudioStreamIndex=$audioIndex',
       if (subtitleIndex != null) 'SubtitleStreamIndex=$subtitleIndex',
-      if (playSessionId != null) 'PlaySessionId=$playSessionId',
+      if (playSessionId != null) 'PlaySessionId=${Uri.encodeQueryComponent(playSessionId)}',
       'VideoCodec=h264,hevc',
       'AudioCodec=aac,mp3,ac3,eac3',
-      if (token.isNotEmpty) '${tokenParam(type)}=$token',
+      if (token.isNotEmpty) '${tokenParam(type)}=${Uri.encodeQueryComponent(token)}',
     ];
     return '${apiBase}Videos/$itemId/master.m3u8?${q.join('&')}';
   }
 
   String subtitleUrl(String itemId, String mediaSourceId, int index, String format) =>
-      '${apiBase}Videos/$itemId/$mediaSourceId/Subtitles/$index/Stream.$format${token.isNotEmpty ? '?${tokenParam(type)}=$token' : ''}';
+      '${apiBase}Videos/$itemId/$mediaSourceId/Subtitles/$index/Stream.$format${token.isNotEmpty ? '?${tokenParam(type)}=${Uri.encodeQueryComponent(token)}' : ''}';
 
-  /// Resolve a server-relative URL (DirectStreamUrl / TranscodingUrl / DeliveryUrl).
+  bool ownsUrl(Uri u) {
+    final base = Uri.parse(baseUrl);
+    final path = base.path.replaceFirst(RegExp(r'/+$'), '');
+    return u.isScheme(base.scheme) && u.host == base.host && u.port == base.port &&
+        (u.path == path || u.path.startsWith('$path/'));
+  }
+
+  /// Keep auth in the server URL. Player-wide headers would also reach CDN redirects.
   String resolve(String raw) {
-    if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
-    var r = raw.replaceFirst(RegExp(r'^/+'), '');
+    final u = Uri.parse(raw);
+    if (u.hasScheme || u.hasAuthority) {
+      final absolute = Uri.parse(baseUrl).resolveUri(u);
+      if (!ownsUrl(absolute)) return absolute.toString();
+    }
+    var path = u.path.replaceFirst(RegExp(r'^/+'), '');
     final basePath = Uri.parse(baseUrl).path.replaceAll(RegExp(r'^/+|/+$'), '');
-    if (basePath.isNotEmpty && r.startsWith('$basePath/')) r = r.substring(basePath.length + 1);
-    if (r.toLowerCase().startsWith('emby/')) r = r.substring(5);
-    final url = '$apiBase$r';
-    if (token.isEmpty || url.contains('api_key=') || url.contains('ApiKey=')) return url;
-    return '$url${url.contains('?') ? '&' : '?'}${tokenParam(type)}=$token';
+    if (basePath.isNotEmpty && path.startsWith('$basePath/')) path = path.substring(basePath.length + 1);
+    if (path.toLowerCase().startsWith('emby/')) path = path.substring(5);
+    final params = Map.of(u.queryParametersAll);
+    final key = params.keys.where((k) => ['api_key', 'apikey'].contains(k.toLowerCase())).firstOrNull;
+    if (key != null) {
+      final values = params.remove(key)!;
+      params[tokenParam(type)] = values;
+    } else if (token.isNotEmpty) {
+      params[tokenParam(type)] = [token];
+    }
+    final query = params.isEmpty ? '' : '?${Uri(queryParameters: params).query}';
+    return '$apiBase$path$query${u.hasFragment ? '#${u.fragment}' : ''}';
   }
 }

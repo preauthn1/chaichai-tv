@@ -12,6 +12,7 @@ import 'package:shelf_router/shelf_router.dart';
 
 import '../../app/app_state.dart';
 import '../../app/services.dart';
+import '../../app/redaction.dart';
 import '../../data/danmaku/danmaku_api.dart';
 import '../../data/emby/server_config.dart';
 import '../../data/store/settings.dart';
@@ -193,7 +194,7 @@ class ConsoleServer {
   }
 
   static Response _json(Object? body, [int status = 200]) => Response(status, body: jsonEncode(body), headers: {'content-type': 'application/json; charset=utf-8'});
-  static Response _err(int status, String message) => _json({'error': message}, status);
+  static Response _err(int status, String message) => _json({'error': redactCredentials(message)}, status);
 
   Future<List<int>> _bytes(Request r, int limit) async {
     if (r.contentLength case final length? when length > limit) throw const ConsoleError(413, '请求过大');
@@ -292,7 +293,7 @@ class ConsoleServer {
       directOnly: b['directOnly'] is bool ? b['directOnly'] as bool : base?.directOnly,
       enableStrmDirectPlay: b['enableStrmDirectPlay'] is bool ? b['enableStrmDirectPlay'] as bool : base?.enableStrmDirectPlay,
       backupRoutes: routes,
-      clearSession: base != null && (base.host != e.host || base.port != e.port || base.username != user || base.password != pw),
+      clearSession: base != null && (base.primaryEndpoint.display != e.display || base.username != user || base.password != pw),
     );
     return s;
   }
@@ -521,7 +522,7 @@ class ConsoleServer {
     r.post(
       '/api/fonts',
       _api((req) async {
-        final name = Uri.decodeComponent(req.url.queryParameters['name'] ?? '');
+        final name = req.url.queryParameters['name'] ?? '';
         final bytes = await _bytes(req, _maxUploadBytes);
         final saved = await svc.fonts.save(name, bytes);
         app.toast('已导入字体 $saved');
@@ -660,7 +661,7 @@ class ConsoleServer {
         final b = await _body(req);
         final url = '${b['url'] ?? ''}'.trim();
         final u = Uri.tryParse(url);
-        if (u == null || !(u.scheme == 'http' || u.scheme == 'https')) throw const FormatException('只支持 http/https 地址');
+        if (u == null || !(u.scheme == 'http' || u.scheme == 'https') || u.host.isEmpty) throw const FormatException('只支持 http/https 地址');
         svc.navigate?.call('/player/url?url=${Uri.encodeComponent(url)}&title=${Uri.encodeComponent('${b['title'] ?? '手机推送'}')}&t=${DateTime.now().millisecondsSinceEpoch}');
         return null;
       }),

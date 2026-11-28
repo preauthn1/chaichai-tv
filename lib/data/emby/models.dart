@@ -100,6 +100,7 @@ class MediaSource {
       size = _int(raw['Size']),
       bitrate = _int(raw['Bitrate']),
       runTimeTicks = _int(raw['RunTimeTicks']),
+      supportsDirectPlay = raw['SupportsDirectPlay'] == true,
       supportsDirectStream = raw['SupportsDirectStream'] != false,
       supportsTranscoding = raw['SupportsTranscoding'] != false,
       directStreamUrl = _str(raw['DirectStreamUrl']),
@@ -111,7 +112,7 @@ class MediaSource {
   final String id;
   final String? name, path, container, directStreamUrl, transcodingUrl, liveStreamId;
   final int? size, bitrate, runTimeTicks;
-  final bool supportsDirectStream, supportsTranscoding, requiresClosing;
+  final bool supportsDirectPlay, supportsDirectStream, supportsTranscoding, requiresClosing;
   final List<MediaStream> mediaStreams;
 
   MediaStream? get video => mediaStreams.where((s) => s.isVideo).firstOrNull;

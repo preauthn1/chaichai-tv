@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:fluent_ui/fluent_ui.dart';
-import 'package:path_provider/path_provider.dart';
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:go_router/go_router.dart';
 import 'package:pad/pad.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -196,7 +196,7 @@ class _BackupPageState extends State<BackupPage> {
                         ? null
                         : () => _run(() async {
                             final p = await w.peek();
-                            if (!mounted) return;
+                            if (!context.mounted) return;
                             if (!await confirmTv(context, '从 WebDAV 恢复', '备份时间 ${p['exportedAt']}，包含 ${p['servers']} 个服务器、${p['settings']} 项设置。会覆盖电视上的同名项。', ok: '恢复')) return;
                             await w.restore();
                           }, '已恢复'),
@@ -210,7 +210,7 @@ class _BackupPageState extends State<BackupPage> {
             children: [
               Text('缓存', style: context.type.subtitle),
               const SizedBox(height: 4),
-              Text('图片缓存、更新安装包、在线字幕和临时文件。', style: context.type.caption),
+              Text('海报、剧照和首页内存缓存。', style: context.type.caption),
               const SizedBox(height: 12),
               TvButton(
                 label: '清除缓存',
@@ -218,15 +218,8 @@ class _BackupPageState extends State<BackupPage> {
                     ? null
                     : () => _run(() async {
                         await DefaultCacheManager().emptyCache();
+                        await CachedNetworkImageProvider.defaultCacheManager.emptyCache();
                         PaintingBinding.instance.imageCache.clear();
-                        final tmp = await getTemporaryDirectory();
-                        if (await tmp.exists()) {
-                          for (final e in tmp.listSync()) {
-                            try {
-                              await e.delete(recursive: true);
-                            } catch (_) {}
-                          }
-                        }
                         app.homeCache.clear();
                       }, '缓存已清除完毕'),
               ),

@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:io';
 
 import 'package:dio/dio.dart' as d;
+import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -23,7 +25,8 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
 
   bool running = false;
   String? coreVersion, error, abi;
-  int? _mixedPort, _ctlPort;
+  int? _mixedPort;
+  String? _controllerPath;
   String? _secret, _proxyUser, _proxyPass;
 
   @override
@@ -33,8 +36,8 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
   @override
   String? get proxyPass => _proxyPass;
 
-  String get subscription => app.settings.prefs.getString('mihomo.sub') ?? '';
-  String get customYaml => app.settings.prefs.getString('mihomo.yaml') ?? '';
+  String get subscription => app.settings.privateValue('mihomo.sub') ?? '';
+  String get customYaml => app.settings.privateValue('mihomo.yaml') ?? '';
   String get source => app.settings.prefs.getString('mihomo.source') ?? (customYaml.isNotEmpty ? 'yaml' : 'sub');
 
   static final _rng = Random.secure();
@@ -47,19 +50,21 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
 
   /// Called at startup and whenever network settings change.
   Future<void> restore() async {
+    _lastKey = _networkKey;
     app.settings.addListener(_onSettings);
     if (_wanted) await start().catchError((_) {});
   }
 
   String _lastKey = '';
-  void _onSettings() {
-    final key =
+  String get _networkKey =>
         '${app.settings.s('net.mode')}|${app.settings.s('proxy.protocol')}|${app.settings.s('proxy.host')}|${app.settings.i('proxy.port')}|${app.settings.s('proxy.username')}|${app.settings.s('proxy.password')}|${app.settings.s('mihomo.mode')}';
+  void _onSettings() {
+    final key = _networkKey;
     if (key == _lastKey) return;
     _lastKey = key;
     if (_wanted) {
       unawaited(start().catchError((_) {}));
-    } else if (running) {
+    } else {
       unawaited(stop());
     }
   }
@@ -81,7 +86,7 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     'yamlSet': customYaml.isNotEmpty,
     'mode': app.settings.s('mihomo.mode'),
     'netMode': app.settings.s('net.mode'),
-    'boundary': running ? {'listener': '127.0.0.1:$_mixedPort（仅本应用，带密码）', 'controller': '127.0.0.1:$_ctlPort', 'tun': false, 'allowLan': false, 'systemProxy': false} : null,
+    'boundary': running ? {'listener': '127.0.0.1:$_mixedPort（仅本应用，带密码）', 'controller': '应用私有套接字', 'tun': false, 'allowLan': false, 'systemProxy': false} : null,
   };
 
   /// Generated config for subscription / socks5-bridge mode. The native side still
@@ -136,29 +141,45 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     return buf.toString();
   }
 
-  Future<void> start() async {
+  Future<void> _pending = Future.value();
+
+  Future<void> _enqueue(Future<void> Function() op) {
+    final next = _pending.then((_) => op());
+    _pending = next.catchError((_) {});
+    return next;
+  }
+
+  Future<void> start() => _enqueue(_start);
+
+  Future<void> _start() async {
     error = null;
     try {
-      final yaml = source == 'yaml' && customYaml.isNotEmpty && app.settings.s('net.mode') == 'mihomo' ? customYaml : _generated();
+      final yaml = source == 'yaml' && customYaml.isNotEmpty && !(app.settings.s('net.mode') == 'proxy' && app.settings.s('proxy.protocol') == 'socks5') ? customYaml : _generated();
       _secret = _rand(18);
       _proxyUser = 'cc${_rand(6)}';
       _proxyPass = _rand(18);
       final r = await _channel.invokeMapMethod<String, dynamic>('start', {'yaml': yaml, 'secret': _secret, 'proxyUser': _proxyUser, 'proxyPass': _proxyPass});
       running = r?['running'] == true;
       _mixedPort = (r?['mixedPort'] as num?)?.toInt();
-      _ctlPort = (r?['controllerPort'] as num?)?.toInt();
+      _controllerPath = r?['controllerPath'] as String?;
       coreVersion = r?['version'] as String?;
       abi = r?['abi'] as String?;
-      if (!running) error = '${r?['output'] ?? '启动失败'}';
+      if (!running) error = '核心启动失败，请检查配置';
       // Wait for the controller to answer before routing traffic through it.
       if (running) {
+        var ready = false;
         for (var i = 0; i < 30; i++) {
           try {
             await _ctl('GET', '/version');
+            ready = true;
             break;
           } catch (_) {
             await Future<void>.delayed(const Duration(milliseconds: 200));
           }
+        }
+        if (!ready) {
+          await _stop();
+          throw StateError('无法连接 mihomo 控制接口');
         }
         // http providers load in the background; give the first pull a moment so the
         // node list is populated when the page re-reads.
@@ -183,7 +204,9 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     app.notifyListeners();
   }
 
-  Future<void> stop() async {
+  Future<void> stop() => _enqueue(_stop);
+
+  Future<void> _stop() async {
     try {
       await _channel.invokeMethod('stop');
     } catch (_) {}
@@ -198,7 +221,7 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
       final u = Uri.tryParse(url);
       if (u == null || !(u.scheme == 'http' || u.scheme == 'https') || u.host.isEmpty) throw const FormatException('订阅地址必须是 http/https');
     }
-    await app.settings.prefs.setString('mihomo.sub', url);
+    await app.settings.setPrivateValue('mihomo.sub', url);
     await app.settings.prefs.setString('mihomo.source', 'sub');
     if (running || app.settings.s('net.mode') == 'mihomo') await start();
   }
@@ -211,11 +234,11 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     final r = await _channel.invokeMapMethod<String, dynamic>('validate', {'yaml': yaml});
     final ok = r?['ok'] == true;
     if (ok && activate) {
-      await app.settings.prefs.setString('mihomo.yaml', yaml);
+      await app.settings.setPrivateValue('mihomo.yaml', yaml);
       await app.settings.prefs.setString('mihomo.source', 'yaml');
       await start();
     }
-    return {'ok': ok, 'output': r?['output'], 'activated': ok && activate, ...describe()};
+    return {'ok': ok, 'output': ok ? '校验通过' : '配置未通过核心校验', 'activated': ok && activate && running, ...describe()};
   }
 
   Future<void> updateSubscription() async {
@@ -227,8 +250,12 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
   }
 
   Future<dynamic> _ctl(String method, String path, {Object? body, Duration timeout = const Duration(seconds: 8)}) async {
-    if (!running || _ctlPort == null) throw StateError('mihomo 未运行');
-    final dio = d.Dio(d.BaseOptions(baseUrl: 'http://127.0.0.1:$_ctlPort', connectTimeout: const Duration(seconds: 3), receiveTimeout: timeout, validateStatus: (_) => true));
+    final pathToSocket = _controllerPath;
+    if (!running || pathToSocket == null) throw StateError('mihomo 未运行');
+    final dio = d.Dio(d.BaseOptions(baseUrl: 'http://localhost', connectTimeout: const Duration(seconds: 3), receiveTimeout: timeout, validateStatus: (_) => true));
+    dio.httpClientAdapter = IOHttpClientAdapter(createHttpClient: () => HttpClient()
+      ..findProxy = ((_) => 'DIRECT')
+      ..connectionFactory = (_, _, _) => Socket.startConnect(InternetAddress(pathToSocket, type: InternetAddressType.unix), 0));
     try {
       final r = await dio.request(
         path,
@@ -236,7 +263,7 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
         options: d.Options(method: method, headers: {'Authorization': 'Bearer $_secret'}),
       );
       final s = r.statusCode ?? 0;
-      if (s == 503 || s == 504) return {'timeout': true};
+      if ((s == 503 || s == 504) && path.contains('/delay?')) return {};
       if (s >= 400) throw Exception('mihomo 返回 $s');
       return r.data;
     } finally {
@@ -290,20 +317,9 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     } catch (_) {}
     String? hint;
     if (nodes.isEmpty) {
-      final log = await logTail();
-      final err = RegExp(r'msg="(\[Provider\][^"]*)"').allMatches(log).map((m) => m.group(1)!).lastOrNull;
-      hint = err == null ? '订阅里还没有可用节点，正在拉取或订阅为空' : '订阅拉取失败：${err.replaceAll(r'\"', '"')}';
+      hint = '尚无可用节点，请检查订阅地址及网络后更新订阅';
     }
     return {'groups': groups, 'nodes': nodes, 'providers': providers, 'hint': hint, ...describe()};
-  }
-
-  Future<String> logTail() async {
-    try {
-      final r = await _channel.invokeMapMethod<String, dynamic>('log');
-      return '${r?['log'] ?? ''}';
-    } catch (_) {
-      return '';
-    }
   }
 
   Future<void> select(String group, String name) async {

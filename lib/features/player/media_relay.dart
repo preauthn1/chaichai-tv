@@ -24,6 +24,7 @@ class MediaProxyRelay {
   final ServerSocket _server;
   final OutboundProxy _upstream;
   final String _user, _pass;
+  bool _closed = false;
   final _open = <Socket>{};
 
   static Future<MediaProxyRelay> start(OutboundProxy upstream) async {
@@ -40,15 +41,16 @@ class MediaProxyRelay {
   int get port => _server.port;
 
   bool _authorized(List<String> lines) {
-    final want = 'basic ${base64.encode(utf8.encode('$_user:$_pass'))}';
+    final want = base64.encode(utf8.encode('$_user:$_pass'));
     for (final l in lines.skip(1)) {
       final i = l.indexOf(':');
-      if (i > 0 && l.substring(0, i).trim().toLowerCase() == 'proxy-authorization' && l.substring(i + 1).trim().toLowerCase() == want.toLowerCase()) return true;
+      if (i > 0 && l.substring(0, i).trim().toLowerCase() == 'proxy-authorization' && RegExp(r'^Basic +', caseSensitive: false).hasMatch(l.substring(i + 1).trim()) && l.substring(i + 1).trim().split(RegExp(r' +')).last == want) return true;
     }
     return false;
   }
 
   Future<void> close() async {
+    _closed = true;
     await _server.close();
     for (final c in _open.toList()) {
       c.destroy();
@@ -59,6 +61,7 @@ class MediaProxyRelay {
   String get _auth => _upstream.username == null ? '' : 'Proxy-Authorization: Basic ${base64.encode(utf8.encode('${_upstream.username}:${_upstream.password ?? ''}'))}\r\n';
 
   Future<void> _serve(Socket client) async {
+    if (_closed) return client.destroy();
     _open.add(client);
     final cin = StreamIterator<Uint8List>(client);
     Socket? up;
@@ -78,6 +81,7 @@ class MediaProxyRelay {
       if (!_authorized(lines)) return await _reply(client, 407);
 
       up = await Socket.connect(_upstream.host, _upstream.port, timeout: const Duration(seconds: 10));
+      if (_closed) return _drop(client, up);
       _open.add(up);
       uin = StreamIterator<Uint8List>(up);
       if (method == 'CONNECT') {
@@ -114,6 +118,7 @@ class MediaProxyRelay {
     try {
       while (await from.moveNext()) {
         to.add(from.current);
+        await to.flush();
       }
     } catch (_) {}
     try {

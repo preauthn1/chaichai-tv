@@ -21,12 +21,13 @@ class Endpoint {
     final h = host.trim().replaceAll(RegExp(r'/+$'), '');
     final hasScheme = RegExp(r'^https?://', caseSensitive: false).hasMatch(h);
     if (h.isEmpty) return Endpoint(proto, '', port, p);
-    final uri = Uri.tryParse(hasScheme ? h : '$proto://$h');
+    final bareIpv6 = !hasScheme && !h.startsWith('[') && ':'.allMatches(h).length > 1 && !h.contains('/');
+    final uri = Uri.tryParse(hasScheme ? h : '$proto://${bareIpv6 ? '[$h]' : h}');
     if (uri != null && uri.host.isNotEmpty) {
       final up = _path(uri.path);
       final scheme = _proto(uri.scheme);
       var outPort = port;
-      if (uri.hasPort && uri.port > 0 && uri.port < 65536) {
+      if (uri.hasPort || RegExp(r':\d+$').hasMatch(h.split('://').last.split('/').first)) {
         outPort = uri.port;
       } else if (hasScheme) {
         outPort = defaultPort(scheme);
@@ -47,8 +48,8 @@ class Endpoint {
   }
 
   String get pathSuffix => path.isEmpty ? '' : '/$path';
-  String get display => '$protocol://$host:$port$pathSuffix';
-  String get baseUrl => '$protocol://$host:$port$pathSuffix/';
+  String get display => '$protocol://${host.contains(':') ? '[$host]' : host}:$port$pathSuffix';
+  String get baseUrl => '$display/';
 }
 
 /// Alternate address for the same server ("备用线路").

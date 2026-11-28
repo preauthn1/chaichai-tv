@@ -210,11 +210,11 @@ Future<PlaybackPlan> resolvePlayback(
   MediaStream? audio,
   MediaStream? subtitle,
   int startTicks = 0,
-  bool forceTranscode = false,
+  bool? forceTranscode,
   int? bitrate,
 }) async {
   final mode = s.s('player.playMode');
-  final transcode = forceTranscode || mode == 'transcode';
+  final transcode = forceTranscode ?? (mode == 'transcode');
   final br = bitrate ?? s.i('player.transcodeBitrate');
   final maxH = br <= 0 ? null : (br >= 10000000 ? 1080 : (br >= 4000000 ? 720 : 480));
   final info = await c.playbackInfo(item.id, {
@@ -225,7 +225,7 @@ Future<PlaybackPlan> resolvePlayback(
     'SubtitleStreamIndex': subtitle?.index,
     'EnableDirectPlay': !transcode,
     'EnableDirectStream': !transcode,
-    'EnableTranscoding': mode != 'direct',
+    'EnableTranscoding': transcode || mode != 'direct',
     'MaxStreamingBitrate': transcode && br > 0 ? br : 200000000,
     if (maxH != null && transcode) 'MaxHeight': maxH,
     'AllowVideoStreamCopy': !transcode,
@@ -235,7 +235,7 @@ Future<PlaybackPlan> resolvePlayback(
   });
   if (info.errorCode != null && info.mediaSources.isEmpty) throw EmbyException('服务器拒绝播放：${info.errorCode}');
   final src = info.mediaSources.where((m) => m.id == source.id).firstOrNull ?? info.mediaSources.firstOrNull ?? source;
-  final headers = c.mediaHeaders;
+  final headers = {'User-Agent': c.userAgent};
 
   // External subtitle URLs (text subs delivered externally by the server).
   final ext = <(String, String, String?)>[];
@@ -252,12 +252,12 @@ Future<PlaybackPlan> resolvePlayback(
   if (!transcode && strm && src.isStrm && (src.path ?? '').startsWith('http')) {
     return PlaybackPlan(url: src.path!, source: src, method: 'Strm', playSessionId: info.playSessionId, headers: const {}, externalSubs: ext);
   }
-  if (!transcode && src.supportsDirectStream) {
+  if (!transcode && (src.supportsDirectPlay || src.supportsDirectStream)) {
     final container = (src.container ?? 'mkv').split(',').first;
     final url = src.directStreamUrl != null && src.directStreamUrl!.isNotEmpty ? c.resolve(src.directStreamUrl!) : c.streamUrl(item.id, src.id, container, startTicks: 0);
-    return PlaybackPlan(url: url, source: src, method: 'DirectPlay', playSessionId: info.playSessionId, headers: headers, externalSubs: ext);
+    return PlaybackPlan(url: url, source: src, method: src.supportsDirectPlay || src.directStreamUrl == null ? 'DirectPlay' : 'DirectStream', playSessionId: info.playSessionId, headers: headers, externalSubs: ext);
   }
-  if (mode == 'direct') throw EmbyException('此媒体不支持直接播放，请在设置中开启转码');
+  if ((!transcode && mode == 'direct') || !src.supportsTranscoding) throw EmbyException('当前播放方式不可用，请更换版本或播放方式');
   final url = src.transcodingUrl != null && src.transcodingUrl!.isNotEmpty
       ? c.resolve(src.transcodingUrl!)
       : c.transcodeUrl(
