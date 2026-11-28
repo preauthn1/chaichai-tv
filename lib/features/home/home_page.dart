@@ -19,10 +19,10 @@ enum HomeTab { media, favorites, history, search }
 
 /// Home: top bar, focus backdrop, then per-tab content.
 class HomePage extends StatefulWidget {
-  const HomePage({required this.app, required this.svc, this.initialTab, super.key});
+  const HomePage({required this.app, required this.svc, this.initialTab, this.initialQuery, super.key});
   final AppState app;
   final Services svc;
-  final String? initialTab;
+  final String? initialTab, initialQuery;
   @override
   State<HomePage> createState() => _HomePageState();
 }
@@ -32,6 +32,7 @@ class _HomePageState extends State<HomePage> {
   HomeData? _data;
   String? _error;
   bool _loading = true;
+  int _generation = 0;
   MediaItem? _focused;
   final _scroll = ScrollController();
   final _tabNodes = {for (final t in HomeTab.values) t: FocusNode(debugLabel: 'tab-${t.name}')};
@@ -42,11 +43,17 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    _account = (client?.server.id, client?.userId);
+    app.servers.addListener(_onServer);
+    _homeSettings = _dataSettings;
+    app.settings.addListener(_settingsChanged);
     unawaited(_load());
   }
 
   @override
   void dispose() {
+    app.servers.removeListener(_onServer);
+    app.settings.removeListener(_settingsChanged);
     _scroll.dispose();
     for (final n in _tabNodes.values) {
       n.dispose();
@@ -54,13 +61,43 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
+  late (String?, String?) _account;
+  void _onServer() {
+    final next = (client?.server.id, client?.userId);
+    if (next == _account) return;
+    _account = next;
+    setState(() {
+      _data = null;
+      _focused = null;
+      _error = null;
+      _loading = true;
+    });
+    unawaited(_load());
+  }
+
+  late String _homeSettings;
+  String get _dataSettings =>
+      ['home.latestLimit', 'home.unplayedOnly', 'home.followLibrarySort', 'home.resume', 'home.favorites', 'home.latestPerLibrary', 'library.defaultSort'].map(app.settings.s).join('|');
+  void _settingsChanged() {
+    if (_dataSettings != _homeSettings) {
+      _homeSettings = _dataSettings;
+      unawaited(_load(force: true));
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
   Future<void> _load({bool force = false}) async {
+    if (!mounted) return;
+    final generation = ++_generation;
     final c = client;
     if (c == null) {
-      if (mounted) context.go('/servers');
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && client == null) context.go('/servers');
+      });
       return;
     }
-    final cacheKey = 'home:${c.server.id}';
+    final cacheKey = 'home:${c.server.id}/${c.userId}';
     final cached = app.homeCache[cacheKey];
     if (!force && cached is HomeData) {
       setState(() {
@@ -68,7 +105,7 @@ class _HomePageState extends State<HomePage> {
         _loading = false;
       });
     } else if (_data == null) {
-      final snap = app.settings.b('home.snapshotCache') ? HomeData.fromSnapshot(app.settings.blob<Map>('home.snapshot.${c.server.id}')) : null;
+      final snap = app.settings.b('home.snapshotCache') ? HomeData.fromSnapshot(app.settings.blob<Map>('home.snapshot.${c.server.id}'), userId: c.userId) : null;
       if (snap != null) {
         setState(() {
           _data = snap;
@@ -78,16 +115,16 @@ class _HomePageState extends State<HomePage> {
     }
     try {
       final d = await HomeData.load(c, app.settings);
-      if (!mounted || client?.server.id != c.server.id) return;
+      if (!mounted || generation != _generation || client?.server.id != c.server.id) return;
       app.homeCache[cacheKey] = d;
-      if (app.settings.b('home.snapshotCache')) unawaited(app.settings.setBlob('home.snapshot.${c.server.id}', d.toSnapshot()));
+      if (app.settings.b('home.snapshotCache')) unawaited(app.settings.setBlob('home.snapshot.${c.server.id}', d.toSnapshot(userId: c.userId), maxBytes: 512 * 1024));
       setState(() {
         _data = d;
         _error = null;
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _generation) return;
       setState(() {
         _error = '$e';
         _loading = false;
@@ -114,9 +151,10 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  void _play(MediaItem i) {
+  Future<void> _play(MediaItem i) async {
     final start = i.userData?.playbackPositionTicks ?? 0;
-    context.push('/player/${i.id}?server=${client!.server.id}&start=$start&t=${DateTime.now().millisecondsSinceEpoch}');
+    await context.push('/player/${i.id}?server=${client!.server.id}&start=$start&t=${DateTime.now().millisecondsSinceEpoch}');
+    if (mounted) await _load(force: true);
   }
 
   Future<void> _itemMenu(MediaItem i) async {
@@ -175,6 +213,7 @@ class _HomePageState extends State<HomePage> {
     final s = app.servers.byId(r)!;
     if (!s.isLoggedIn) return context.go('/servers');
     await app.switchServer(r);
+    if (!mounted) return;
     setState(() {
       _data = null;
       _loading = true;
@@ -185,7 +224,8 @@ class _HomePageState extends State<HomePage> {
   KeyEventResult _onBack() {
     // Home stays mounted under pushed pages (library, detail, settings…). Its back listener
     // must only act while home itself is on top; otherwise let the router pop normally.
-    if (ModalRoute.of(context)?.isCurrent == false) return KeyEventResult.ignored;
+    final shellRoute = ModalRoute.of(Navigator.of(context).context);
+    if (ModalRoute.of(context)?.isCurrent != true || shellRoute?.isCurrent == false || context.canPop()) return KeyEventResult.ignored;
     if (_tab != HomeTab.media) {
       setState(() => _tab = HomeTab.media);
       _tabNodes[HomeTab.media]!.requestFocus();
@@ -243,6 +283,7 @@ class _HomePageState extends State<HomePage> {
         final views = _allViews;
         if (views.isEmpty) return;
         while (mounted) {
+          if (!mounted) return;
           final v = await pickTv<String>(context, title: '隐藏媒体库（确认键切换）', options: [for (final x in views) (x.id, x.name, _hidden.contains(x.id) ? '已隐藏' : '显示中'), ('@done', '完成', null)]);
           if (v == null || v == '@done') break;
           final h = {..._hidden};
@@ -354,7 +395,7 @@ class _HomePageState extends State<HomePage> {
           landscape: true,
         );
       case HomeTab.search:
-        return SearchView(app: app, svc: widget.svc, onOpen: _openItem);
+        return SearchView(app: app, svc: widget.svc, initialQuery: widget.initialQuery, onOpen: _openItem);
     }
   }
 }
@@ -402,7 +443,7 @@ class _TopBar extends StatelessWidget {
                     Icon(icon, size: 16, color: fg),
                     const SizedBox(width: 6),
                     ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 180),
+                      constraints: BoxConstraints(maxWidth: (MediaQuery.sizeOf(context).width - 690).clamp(74, 180)),
                       child: Text(
                         label,
                         maxLines: 1,
@@ -428,7 +469,7 @@ class _TopBar extends StatelessWidget {
       icon,
       selected: tab == t,
       node: nodes[t],
-      autofocus: t == HomeTab.media,
+      autofocus: t == tab,
       onPressed: () => onTab(t),
       onFocus: confirm
           ? null
@@ -437,7 +478,7 @@ class _TopBar extends StatelessWidget {
             },
     );
     return Padding(
-      padding: const EdgeInsets.fromLTRB(Tv.safeH, Tv.safeV - 6, 200, 6),
+      padding: const EdgeInsets.fromLTRB(Tv.safeH, Tv.safeV, Tv.safeH, 6),
       child: FocusTraversalGroup(
         child: Row(
           children: [
@@ -542,7 +583,12 @@ class _GridTabState extends State<_GridTab> {
   Future<void> _run() async {
     try {
       final l = await widget.load();
-      if (mounted) setState(() => _items = l);
+      if (mounted) {
+        setState(() {
+          _items = l;
+          _error = null;
+        });
+      }
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     }

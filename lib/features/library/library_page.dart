@@ -12,10 +12,11 @@ import '../common/media_card.dart';
 
 /// Paged library / collection grid with sort and filters.
 class LibraryPage extends StatefulWidget {
-  const LibraryPage({required this.app, required this.libraryId, required this.title, required this.collection, super.key});
+  const LibraryPage({required this.app, required this.libraryId, required this.title, required this.collection, this.serverId, super.key});
   final AppState app;
   final String libraryId, title;
   final bool collection;
+  final String? serverId;
   @override
   State<LibraryPage> createState() => _LibraryPageState();
 }
@@ -32,18 +33,31 @@ class _LibraryPageState extends State<LibraryPage> {
   AppState get app => widget.app;
   String get _sortKey => app.settings.b('library.perLibrarySort') ? 'lib.sort.${widget.libraryId}' : 'lib.sort.all';
 
+  EmbyClient? _owned;
+  EmbyClient? get _client => widget.serverId == null ? app.client : _owned;
+
+  @override
+  void dispose() {
+    _owned?.close();
+    super.dispose();
+  }
+
   @override
   void initState() {
     super.initState();
+    final server = widget.serverId == null ? null : app.servers.byId(widget.serverId!);
+    if (server != null) _owned = app.clientFor(server);
     _sort = LibrarySort.byName(app.settings.prefs.getString(_sortKey) ?? app.settings.s('library.defaultSort'));
     if (widget.collection) _sort = LibrarySort.premiere;
     unawaited(_more());
   }
 
   Future<void> _reset() async {
+    if (!mounted) return;
     _gen++;
     setState(() {
       _items.clear();
+      _loading = false;
       _total = -1;
       _error = null;
     });
@@ -51,7 +65,7 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   Future<void> _more() async {
-    final c = app.client;
+    final c = _client;
     if (c == null || _loading || (_total >= 0 && _items.length >= _total)) return;
     final gen = _gen;
     setState(() => _loading = true);
@@ -68,7 +82,11 @@ class _LibraryPageState extends State<LibraryPage> {
       if (!mounted || gen != _gen) return;
       setState(() {
         _items.addAll(r.items);
-        _total = r.total;
+        _total = r.items.isEmpty
+            ? _items.length
+            : r.total > 0
+            ? r.total
+            : (r.items.length < 60 ? _items.length : -1);
       });
     } catch (e) {
       if (mounted && gen == _gen) setState(() => _error = '$e');
@@ -98,13 +116,13 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   void _open(MediaItem i) {
-    final sid = app.servers.activeId;
+    final sid = _client!.server.id;
     if (i.isBoxSet) {
-      context.push('/collection/${i.id}?title=${Uri.encodeComponent(i.name)}');
+      context.push('/collection/${i.id}?title=${Uri.encodeComponent(i.name)}&server=$sid');
       return;
     }
     if (i.isFolder && !i.isSeries) {
-      context.push('/library/${i.id}?title=${Uri.encodeComponent(i.name)}');
+      context.push('/library/${i.id}?title=${Uri.encodeComponent(i.name)}&server=$sid');
       return;
     }
     context.push('/detail/${i.id}?server=$sid');
@@ -112,8 +130,8 @@ class _LibraryPageState extends State<LibraryPage> {
 
   @override
   Widget build(BuildContext context) {
-    final c = app.client;
-    if (c == null) return const SizedBox.shrink();
+    final c = _client;
+    if (c == null) return const StateView(empty: '服务器不可用');
     final shape = _items.isNotEmpty ? shapeFor(_items.first) : CardShape.poster;
     final size = cardSize(context, shape);
     return Padding(
@@ -131,7 +149,16 @@ class _LibraryPageState extends State<LibraryPage> {
                 const SizedBox(width: 12),
                 if (_total >= 0) Text('$_total 项', style: context.type.caption),
                 const Spacer(),
-                TvButton(label: '排序：${_sort.label}', icon: FluentIcons.sort, compact: true, onPressed: _pickSort),
+                if (_error != null && _items.isNotEmpty)
+                  TvButton(
+                    label: '重试加载',
+                    compact: true,
+                    onPressed: () {
+                      setState(() => _error = null);
+                      unawaited(_more());
+                    },
+                  ),
+                TvButton(label: '排序：${_sort.label}', icon: FluentIcons.sort, compact: true, autofocus: true, onPressed: _pickSort),
                 const SizedBox(width: 10),
                 TvButton(label: _filter == null ? '筛选' : '已筛选', icon: FluentIcons.filter, compact: true, onPressed: _pickFilter),
               ],
@@ -147,7 +174,7 @@ class _LibraryPageState extends State<LibraryPage> {
                 ? const StateView(empty: '这里还没有内容')
                 : NotificationListener<ScrollNotification>(
                     onNotification: (n) {
-                      if (n.metrics.pixels > n.metrics.maxScrollExtent - 600) unawaited(_more());
+                      if (_error == null && n.metrics.pixels > n.metrics.maxScrollExtent - 600) unawaited(_more());
                       return false;
                     },
                     child: GridView.builder(
@@ -156,8 +183,12 @@ class _LibraryPageState extends State<LibraryPage> {
                       gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: size.width + 16, mainAxisExtent: size.height + 64, crossAxisSpacing: 16, mainAxisSpacing: 16),
                       itemCount: _items.length,
                       itemBuilder: (ctx, i) {
-                        if (i >= _items.length - 12) unawaited(_more());
-                        return MediaCard(item: _items[i], client: c, shape: shape, autofocus: i == 0, onPressed: () => _open(_items[i]));
+                        if (i == _items.length - 1) {
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted && _error == null) unawaited(_more());
+                          });
+                        }
+                        return MediaCard(item: _items[i], client: c, shape: shape, onPressed: () => _open(_items[i]));
                       },
                     ),
                   ),

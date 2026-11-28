@@ -61,6 +61,7 @@ class MediaCard extends StatelessWidget {
     final s = shape ?? shapeFor(item);
     final size = cardSize(context, s);
     final url = s == CardShape.landscape ? client.thumb(item, width: (size.width * 2.4).round()) : client.poster(item, width: (size.width * 2.4).round());
+    final resolution = resolutionLabel(item.mediaSources.firstOrNull?.video, PaletteScope.of(context).resolutionStyle);
     final unplayed = item.userData?.unplayedItemCount;
     return SizedBox(
       width: size.width,
@@ -106,6 +107,12 @@ class MediaCard extends StatelessWidget {
                         left: 6,
                         child: _Badge(text: badge!, color: const Color(0xCC000000)),
                       ),
+                    if (resolution.isNotEmpty)
+                      Positioned(
+                        bottom: 7,
+                        right: 6,
+                        child: _Badge(text: resolution, color: const Color(0xCC000000)),
+                      ),
                     if (item.progress > 0.01 && item.progress < 0.98 && item.userData?.played != true)
                       Positioned(
                         left: 0,
@@ -133,7 +140,7 @@ class MediaCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(item.cardTitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.type.bodyStrong?.copyWith(fontSize: 14)),
-                  if (item.cardSubtitle.isNotEmpty) Text(item.cardSubtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.type.caption?.copyWith(fontSize: 12)),
+                  if (item.cardSubtitle.isNotEmpty) Text(item.cardSubtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.type.caption?.copyWith(fontSize: 14)),
                 ],
               ),
             ),
@@ -156,7 +163,7 @@ class _Badge extends StatelessWidget {
         ? Icon(icon, size: 12, color: const Color(0xFFFFFFFF))
         : Text(
             text!,
-            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Color(0xFFFFFFFF)),
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Color(0xFFFFFFFF)),
           ),
   );
 }

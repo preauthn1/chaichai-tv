@@ -6,6 +6,7 @@ import 'package:pad/pad.dart';
 
 import '../../app/app_state.dart';
 import '../../app/services.dart';
+import '../../app/redaction.dart';
 import '../../app/theme.dart';
 import '../../app/ui/tv_widgets.dart';
 import 'mihomo_service.dart';
@@ -70,7 +71,7 @@ class _MihomoPageState extends State<MihomoPage> {
       _retry?.cancel();
       if (_nodes.isEmpty) _retry = Timer(const Duration(seconds: 3), () => unawaited(_load()));
     } catch (e) {
-      if (mounted) setState(() => _err = '$e');
+      if (mounted) setState(() => _err = redactCredentials('$e'));
     }
   }
 
@@ -93,18 +94,23 @@ class _MihomoPageState extends State<MihomoPage> {
     return sel.where((g) => (g['all'] as List).any((n) => names.contains((n as Map)['name']))).firstOrNull ?? sel.firstOrNull;
   }
 
-  Future<void> _pickNode(String name) async {
-    final g = _mainSelector;
-    if (g == null) {
-      widget.app.toast('当前配置没有可手动选择的策略组', error: true);
-      return;
-    }
-    if (!(g['all'] as List).any((n) => (n as Map)['name'] == name)) {
-      widget.app.toast('「${g['name']}」里没有这个节点', error: true);
+  Future<void> _browseNodes() async {
+    final name = await pickTv<String>(
+      context,
+      title: '节点（${_nodes.length}）',
+      selected: _mainSelector?['now'] as String?,
+      options: [
+        for (final node in _nodes) ('${node['name']}', '${node['name']}', [node['type'], if ((_delay[node['name']] ?? node['delay']) case final int d when d > 0) '$d ms'].join(' · ')),
+      ],
+    );
+    if (!mounted || name == null) return;
+    final group = _groups?.where((g) => g['selectable'] == true && (g['all'] as List).any((n) => n['name'] == name)).firstOrNull;
+    if (group == null) {
+      widget.app.toast('此节点由自动策略组管理');
       return;
     }
     await _run(() async {
-      await m.select('${g['name']}', name);
+      await m.select('${group['name']}', name);
       await _load();
     }, '已切换到 $name');
   }
@@ -245,22 +251,7 @@ class _MihomoPageState extends State<MihomoPage> {
                 ),
               )
             else ...[
-              Text('节点（${_nodes.length}）${_mainSelector == null ? '' : ' · 选择后用于「${_mainSelector!['name']}」'}', style: context.type.subtitle),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  for (final n in _nodes)
-                    _NodeTile(
-                      name: '${n['name']}',
-                      type: '${n['type']}',
-                      delay: _delay['${n['name']}'] ?? (n['delay'] as int?),
-                      selected: _mainSelector?['now'] == n['name'],
-                      onPressed: () => _pickNode('${n['name']}'),
-                    ),
-                ],
-              ),
+              TvButton(label: '浏览节点（${_nodes.length}）', primary: true, autofocus: true, onPressed: _browseNodes),
               const SizedBox(height: Tv.gapLarge),
               Text('策略组', style: context.type.subtitle),
               const SizedBox(height: 10),
@@ -300,50 +291,6 @@ class _MihomoPageState extends State<MihomoPage> {
               ),
           ],
         ],
-      ),
-    );
-  }
-}
-
-class _NodeTile extends StatelessWidget {
-  const _NodeTile({required this.name, required this.type, required this.delay, required this.selected, required this.onPressed});
-  final String name, type;
-  final int? delay;
-  final bool selected;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.pal;
-    final d = delay;
-    return TvFocusable(
-      scale: 1.04,
-      onPressed: onPressed,
-      semanticLabel: name,
-      builder: (c, f) => Container(
-        width: 200,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: f ? p.surfaceRaised : p.surface,
-          borderRadius: BorderRadius.circular(Tv.radius),
-          border: Border.all(color: selected ? p.accent : p.stroke, width: selected ? 2 : 1),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.type.bodyStrong),
-            const SizedBox(height: 2),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(type, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.type.caption),
-                ),
-                if (d != null) Text(d > 0 ? '$d ms' : '超时', style: context.type.caption?.copyWith(color: d <= 0 ? Palette.danger : (d < 300 ? Palette.success : Palette.warning))),
-              ],
-            ),
-          ],
-        ),
       ),
     );
   }

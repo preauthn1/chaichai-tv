@@ -87,6 +87,16 @@ class SettingsFrame extends StatelessWidget {
   );
 }
 
+CustomSettingsTile _remoteTile(BuildContext context, SettingsTile tile, {bool autofocus = false}) => CustomSettingsTile(
+  key: tile.key,
+  child: TvFocusable(
+    autofocus: autofocus,
+    scale: 1,
+    onPressed: () => tile.onPressed?.call(context),
+    builder: (_, _) => IgnorePointer(child: tile),
+  ),
+);
+
 /// Top-level settings: one entry per registry section plus dedicated pages.
 class SettingsPage extends StatelessWidget {
   const SettingsPage({required this.app, required this.svc, super.key});
@@ -97,15 +107,13 @@ class SettingsPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.pal;
     var first = true;
-    SettingsTile entry(String route, String title, String? desc, IconData icon) {
+    CustomSettingsTile entry(String route, String title, String? desc, IconData icon) {
       final af = first;
       first = false;
-      return SettingsTile.navigation(
-        leading: Icon(icon, size: 20),
-        title: Text(title),
-        description: desc == null ? null : Text(desc),
-        onPressed: (c) => c.push(route),
-        key: af ? const ValueKey('settings-first') : null,
+      return _remoteTile(
+        context,
+        SettingsTile.navigation(leading: Icon(icon, size: 20), title: Text(title), description: desc == null ? null : Text(desc), onPressed: (c) => c.push(route), key: ValueKey(route)),
+        autofocus: af,
       );
     }
 
@@ -223,16 +231,29 @@ class _SettingsSectionPageState extends State<SettingsSectionPage> {
         if (v != null) await _set(d, v);
       case SettingKind.number:
         final cur = s.get<num>(d.key);
+        if (d.key == 'proxy.port') {
+          final text = await editTextTv(context, app: widget.app, title: d.label, initial: '$cur');
+          if (text != null) {
+            final port = int.tryParse(text);
+            if (port == null || port < 1 || port > 65535) {
+              widget.app.toast('请输入 1 至 65535 的端口', error: true);
+            } else {
+              await _set(d, port);
+            }
+          }
+          return;
+        }
         final step = d.step ?? 1;
         final min = d.min ?? 0, max = d.max ?? 100;
         final count = ((max - min) / step).floor() + 1;
         // Long ranges are thinned so the side sheet stays navigable with the remote.
         final every = count > 60 ? (count / 60).ceil() : 1;
         final values = <num>[for (var i = 0; i < count; i += every) min + i * step];
-        if (!values.any((v) => (v - cur).abs() < step / 2))
+        if (!values.any((v) => (v - cur).abs() < step / 2)) {
           values
             ..add(cur)
             ..sort();
+        }
         String label(num v) {
           final t = v is double && step < 1 ? v.toStringAsFixed(step < .1 ? 2 : 1) : '${v.round()}';
           return d.unit == null ? t : '$t ${d.unit}';
@@ -263,18 +284,22 @@ class _SettingsSectionPageState extends State<SettingsSectionPage> {
     final defs = settingDefs.where((d) => d.section == sec.id && _visible(d)).toList();
     final tiles = <AbstractSettingsTile>[
       for (final d in defs)
-        if (d.kind == SettingKind.toggle)
-          SettingsTile.switchTile(
-            initialValue: s.b(d.key),
-            onToggle: (v) => _set(d, v),
-            onPressed: (_) => _set(d, !s.b(d.key)),
-            title: Text(d.label),
-            description: d.help == null ? null : Text(d.help!),
-          )
-        else
-          SettingsTile.navigation(title: Text(d.label), value: Text(_display(d)), description: d.help == null ? null : Text(d.help!), onPressed: (_) => _edit(d)),
+        _remoteTile(
+          context,
+          d.kind == SettingKind.toggle
+              ? SettingsTile.switchTile(
+                  initialValue: s.b(d.key),
+                  onToggle: (v) => _set(d, v),
+                  onPressed: (_) => _set(d, !s.b(d.key)),
+                  title: Text(d.label),
+                  key: ValueKey(d.key),
+                  description: d.help == null ? null : Text(d.help!),
+                )
+              : SettingsTile.navigation(key: ValueKey(d.key), title: Text(d.label), value: Text(_display(d)), description: d.help == null ? null : Text(d.help!), onPressed: (_) => _edit(d)),
+          autofocus: d == defs.first,
+        ),
     ];
-    final links = <AbstractSettingsTile>[
+    final links = <SettingsTile>[
       if (sec.id == 'danmaku') SettingsTile.navigation(leading: const Icon(FluentIcons.chat), title: const Text('弹幕 API 列表'), onPressed: (c) => c.push('/settings/danmaku-sources')),
       if (sec.id == 'network') SettingsTile.navigation(leading: const Icon(FluentIcons.globe), title: const Text('mihomo 节点与订阅'), onPressed: (c) => c.push('/settings/mihomo')),
       if (sec.id == 'subtitle') SettingsTile.navigation(leading: const Icon(FluentIcons.font), title: const Text('字幕字体管理'), onPressed: (c) => c.push('/settings/fonts')),
@@ -295,7 +320,7 @@ class _SettingsSectionPageState extends State<SettingsSectionPage> {
           contentPadding: const EdgeInsets.only(bottom: Tv.safeV),
           sections: [
             SettingsSection(tiles: tiles),
-            if (links.isNotEmpty) SettingsSection(title: const Text('相关'), tiles: links),
+            if (links.isNotEmpty) SettingsSection(title: const Text('相关'), tiles: [for (final link in links) _remoteTile(context, link)]),
           ],
         ),
       ),

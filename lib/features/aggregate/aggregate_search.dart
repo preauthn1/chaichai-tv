@@ -34,19 +34,9 @@ class AggregateSearch {
       _servers.map((s) async {
         final c = app.clientFor(s);
         try {
-          final r = await c.items(searchTerm: q, includeTypes: 'Movie,Series', limit: 30, sort: LibrarySort.nameAsc).timeout(const Duration(seconds: 12));
-          // Fetch media sources for movies so versions can show resolution tags.
-          final ids = r.items.where((i) => i.isMovie).map((i) => i.id).take(30).join(',');
-          Map<String, MediaItem> full = {};
-          if (ids.isNotEmpty) {
-            try {
-              final d = await c.items(ids: ids, limit: 30).timeout(const Duration(seconds: 8));
-              final withSrc = await Future.wait(d.items.map((i) => c.item(i.id).timeout(const Duration(seconds: 8)).catchError((_) => i)));
-              full = {for (final i in withSrc) i.id: i};
-            } catch (_) {}
-          }
+          final r = await c.items(searchTerm: q, includeTypes: 'Movie,Series', includeSources: true, limit: 30, sort: LibrarySort.nameAsc).timeout(const Duration(seconds: 12));
           for (final i in r.items) {
-            out.add(AggregateHit(s, full[i.id] ?? i));
+            out.add(AggregateHit(s, i));
           }
         } catch (e) {
           onError?.call(s, e);
@@ -130,5 +120,3 @@ class SearchDebounce {
 
   void dispose() => _t?.cancel();
 }
-
-extension on EmbyClient {}

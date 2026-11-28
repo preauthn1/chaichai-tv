@@ -1,6 +1,7 @@
 import 'package:chaichai_tv/app/theme.dart';
 import 'package:chaichai_tv/app/ui/tv_widgets.dart';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:android_tv_text_field/native_textfield_tv.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -18,6 +19,58 @@ Widget _wrap(Widget child) {
 }
 
 void main() {
+  testWidgets('IME opens only on a matching release, and dismissing it restores the field', (t) async {
+    final controller = NativeTextFieldController();
+    final display = FocusNode();
+    await t.pumpWidget(_wrap(TvField(label: '搜索', controller: controller, focusNode: display, autofocus: true)));
+    await t.pumpAndSettle();
+    expect(display.hasPrimaryFocus, true);
+    await t.sendKeyDownEvent(LogicalKeyboardKey.select);
+    await t.pump();
+    expect(find.byType(EditableText), findsNothing);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.select);
+    await t.pumpAndSettle();
+    expect(find.byType(EditableText), findsOneWidget);
+    await t.enterText(find.byType(EditableText), '电影');
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pumpAndSettle();
+    expect(find.byType(EditableText), findsNothing);
+    expect(display.hasPrimaryFocus, true);
+    expect(controller.text, '电影');
+    await t.pumpWidget(const SizedBox());
+    controller.dispose();
+    display.dispose();
+  });
+
+  testWidgets('offscreen selection receives initial focus and returns focus to opener', (t) async {
+    int? picked;
+    final opener = FocusNode();
+    await t.pumpWidget(
+      _wrap(
+        Builder(
+          builder: (context) => TvButton(
+            label: '选集',
+            autofocus: true,
+            focusNode: opener,
+            onPressed: () async {
+              picked = await pickTv<int>(context, title: '选集', selected: 96, options: [for (var i = 0; i < 100; i++) (i, '第 $i 集', null)]);
+            },
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pumpAndSettle();
+    expect(find.text('第 96 集').hitTestable(), findsOneWidget);
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pumpAndSettle();
+    expect(picked, 96);
+    expect(opener.hasPrimaryFocus, isTrue);
+    await t.pumpWidget(const SizedBox());
+    opener.dispose();
+  });
+
   testWidgets('OK key-up after a dialog opens on key-down does not pick the first option', (t) async {
     String? picked = 'none';
     var opened = false;

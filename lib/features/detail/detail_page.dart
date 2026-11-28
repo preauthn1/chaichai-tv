@@ -38,20 +38,21 @@ class _DetailPageState extends State<DetailPage> {
   late EmbyClient _client;
   late ServerConfig _server;
   bool _ownClient = false;
+  int _seasonRequest = 0;
 
-  AppState get app => widget.app;
+  late final AppState app = widget.app;
 
   @override
   void initState() {
     super.initState();
     final s = widget.serverId == null ? app.servers.active : app.servers.byId(widget.serverId!);
-    _server = s ?? app.servers.active!;
-    if (_server.id == app.servers.activeId && app.client != null) {
-      _client = app.client!;
-    } else {
-      _client = app.clientFor(_server);
-      _ownClient = true;
+    if (s == null) {
+      _error = '找不到服务器，请返回服务器列表';
+      return;
     }
+    _server = s;
+    _client = app.clientFor(_server);
+    _ownClient = true;
     unawaited(_load());
   }
 
@@ -77,7 +78,7 @@ class _DetailPageState extends State<DetailPage> {
       unawaited(_client.similar(item.id).then((v) => mounted ? setState(() => _similar = v) : null).catchError((_) {}));
       unawaited(_client.containingCollections(item.id).then((v) => mounted ? setState(() => _collections = v) : null).catchError((_) {}));
       if (item.isSeries) await _loadSeries(item);
-      if (app.settings.b('detail.aggregateVersions') && app.servers.servers.where((s) => s.isLoggedIn).length > 1) unawaited(_loadOtherServers(item));
+      if (mounted && app.settings.b('detail.aggregateVersions') && app.servers.servers.where((s) => s.isLoggedIn).length > 1) unawaited(_loadOtherServers(item));
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     }
@@ -104,12 +105,16 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   Future<void> _loadEpisodes(MediaItem season) async {
-    final eps = await _client.episodes(_item!.id, seasonId: season.id);
-    if (mounted) {
+    final request = ++_seasonRequest;
+    try {
+      final eps = await _client.episodes(_item!.id, seasonId: season.id);
+      if (!mounted || request != _seasonRequest) return;
       setState(() {
         _season = season;
         _episodes = eps;
       });
+    } catch (e) {
+      if (mounted && request == _seasonRequest) app.toast('分集加载失败：$e', error: true);
     }
   }
 
@@ -123,10 +128,15 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
-  void _play(MediaItem target, {bool fromStart = false, String? sourceId}) {
+  Future<void> _play(MediaItem target, {bool fromStart = false, String? sourceId}) async {
+    final launcher = FocusManager.instance.primaryFocus;
     final start = fromStart ? 0 : (target.userData?.playbackPositionTicks ?? 0);
     final src = sourceId ?? (target.id == _item?.id ? _source?.id : null);
-    context.push('/player/${target.id}?server=${_server.id}&start=$start${src != null ? '&source=$src' : ''}&t=${DateTime.now().millisecondsSinceEpoch}');
+    await context.push('/player/${target.id}?server=${_server.id}&start=$start${src != null ? '&source=$src' : ''}&t=${DateTime.now().millisecondsSinceEpoch}');
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    if (launcher?.context != null && launcher!.canRequestFocus) launcher.requestFocus();
+    _nextUp = null;
+    await _load();
   }
 
   Future<void> _toggleFav() async {
@@ -157,7 +167,7 @@ class _DetailPageState extends State<DetailPage> {
     final i = _item!;
     final list = sortVersions(i.mediaSources, app.settings);
     final r = await pickTv<String>(context, title: '选择版本', selected: _source?.id, options: [for (final m in list) (m.id, m.name ?? versionLabel(m), mediaInfoTags(m).join(' · '))]);
-    if (r == null) return;
+    if (r == null || !mounted) return;
     final m = i.mediaSources.firstWhere((x) => x.id == r);
     setState(() => _source = m);
     if (app.settings.b('prio.rememberVersion')) await app.memory.setVersion(_server.id, _group, versionDescriptor(m));
@@ -195,7 +205,7 @@ class _DetailPageState extends State<DetailPage> {
   @override
   Widget build(BuildContext context) {
     final p = context.pal;
-    if (_error != null) return StateView(error: _error, onRetry: _load);
+    if (_error != null) return StateView(error: _error, onRetry: _ownClient ? _load : null);
     final i = _item;
     if (i == null) return const StateView(loading: true);
     final bd = _client.backdrop(i, width: 1600);
@@ -304,7 +314,12 @@ class _DetailPageState extends State<DetailPage> {
                             ),
                           if (resumeTicks > 0 && playTarget != null) TvButton(label: '从头播放', icon: FluentIcons.reset, onPressed: () => _play(playTarget, fromStart: true)),
                           if (i.mediaSources.length > 1) TvButton(label: '版本 ${i.mediaSources.length}', icon: FluentIcons.stack, onPressed: _pickVersion),
-                          TvButton(label: i.userData?.isFavorite == true ? '已收藏' : '收藏', icon: i.userData?.isFavorite == true ? FluentIcons.heart_fill : FluentIcons.heart, onPressed: _toggleFav),
+                          TvButton(
+                            autofocus: playTarget == null,
+                            label: i.userData?.isFavorite == true ? '已收藏' : '收藏',
+                            icon: i.userData?.isFavorite == true ? FluentIcons.heart_fill : FluentIcons.heart,
+                            onPressed: _toggleFav,
+                          ),
                           TvButton(label: i.userData?.played == true ? '已观看' : '标记已看', icon: FluentIcons.check_mark, onPressed: () => _togglePlayed()),
                           if (app.servers.servers.where((s) => s.isLoggedIn).length > 1)
                             TvButton(label: '其他服资源', icon: FluentIcons.search_and_apps, onPressed: () => context.push('/aggregate?q=${Uri.encodeComponent(i.name)}')),
@@ -391,7 +406,7 @@ class _DetailPageState extends State<DetailPage> {
                           children: [
                             TvFocusable(
                               radius: 48,
-                              onPressed: () => context.push('/person/${pe.id}?name=${Uri.encodeComponent(pe.name)}&tag=${pe.primaryImageTag ?? ''}'),
+                              onPressed: () => context.push('/person/${pe.id}?name=${Uri.encodeComponent(pe.name)}&tag=${pe.primaryImageTag ?? ''}&server=${_server.id}'),
                               builder: (c, f) => ClipOval(
                                 child: SizedBox(
                                   width: 96,
@@ -399,7 +414,7 @@ class _DetailPageState extends State<DetailPage> {
                                   child: NetImage(
                                     pe.primaryImageTag == null ? null : _client.imageUrl(pe.id, 'Primary', tag: pe.primaryImageTag, maxWidth: 200),
                                     headers: _client.mediaHeaders,
-                                    placeholder: Container(color: p.surfaceRaised, alignment: Alignment.center, child: Text(pe.name.characters.first)),
+                                    placeholder: Container(color: p.surfaceRaised, alignment: Alignment.center, child: Text(pe.name.characters.firstOrNull ?? '?')),
                                   ),
                                 ),
                               ),
@@ -411,7 +426,7 @@ class _DetailPageState extends State<DetailPage> {
                               overflow: TextOverflow.ellipsis,
                               style: context.type.caption?.copyWith(color: p.text),
                             ),
-                            if (pe.role != null) Text(pe.role!, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.type.caption?.copyWith(fontSize: 11)),
+                            if (pe.role != null) Text(pe.role!, maxLines: 1, overflow: TextOverflow.ellipsis, style: context.type.caption?.copyWith(fontSize: 14)),
                           ],
                         ),
                       );
@@ -428,7 +443,7 @@ class _DetailPageState extends State<DetailPage> {
                     item: _collections[k],
                     client: _client,
                     shape: CardShape.poster,
-                    onPressed: () => context.push('/collection/${_collections[k].id}?title=${Uri.encodeComponent(_collections[k].name)}'),
+                    onPressed: () => context.push('/collection/${_collections[k].id}?title=${Uri.encodeComponent(_collections[k].name)}&server=${_server.id}'),
                   ),
                 ),
               ],
@@ -466,7 +481,7 @@ class _Chip extends StatelessWidget {
       borderRadius: BorderRadius.circular(6),
       border: Border.all(color: context.pal.stroke),
     ),
-    child: Text(t, style: context.type.caption?.copyWith(color: context.pal.text, fontSize: 12)),
+    child: Text(t, style: context.type.caption?.copyWith(color: context.pal.text, fontSize: 14)),
   );
 }
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:go_router/go_router.dart';
 import 'package:pad/pad.dart';
@@ -30,6 +31,7 @@ class ServerListPage extends StatefulWidget {
 }
 
 class _ServerListPageState extends State<ServerListPage> {
+  final _addFocus = FocusNode();
   final _ping = <String, PingState>{};
 
   AppState get app => widget.app;
@@ -44,18 +46,33 @@ class _ServerListPageState extends State<ServerListPage> {
   @override
   void dispose() {
     app.servers.removeListener(_r);
+    _addFocus.dispose();
     super.dispose();
   }
 
   void _r() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() => _ping.removeWhere((id, _) => app.servers.byId(id) == null));
+    if (app.servers.servers.isEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) _addFocus.requestFocus();
+      });
+    }
   }
 
   Future<void> _pingAll() async {
-    await Future.wait(app.servers.servers.map(_pingOne));
+    final pending = app.servers.servers.iterator;
+    Future<void> pingRemaining() async {
+      while (mounted && pending.moveNext()) {
+        await _pingOne(pending.current);
+      }
+    }
+
+    await Future.wait(List.generate(3, (_) => pingRemaining()));
   }
 
   Future<void> _pingOne(ServerConfig s) async {
+    if (!mounted) return;
     setState(() => _ping[s.id] = const PingState(PingStatus.testing));
     final sw = Stopwatch()..start();
     final c = app.clientFor(s);
@@ -117,7 +134,8 @@ class _ServerListPageState extends State<ServerListPage> {
         if (r != null) {
           await app.switchRoute(s, r.isEmpty ? null : r);
           app.toast('已切换到 ${r.isEmpty ? '主线路' : routes.firstWhere((b) => b.id == r).alias}');
-          unawaited(_pingOne(app.servers.byId(s.id)!));
+          final server = app.servers.byId(s.id);
+          if (mounted && server != null) unawaited(_pingOne(server));
         }
       case 'ping':
         await _pingOne(s);
@@ -168,7 +186,7 @@ class _ServerListPageState extends State<ServerListPage> {
               ),
               PadLeft(
                 10,
-                child: TvButton(label: '添加服务器', icon: FluentIcons.add, primary: list.isEmpty, autofocus: list.isEmpty, onPressed: () => context.push('/servers/add')),
+                child: TvButton(label: '添加服务器', focusNode: _addFocus, icon: FluentIcons.add, primary: list.isEmpty, autofocus: list.isEmpty, onPressed: () => context.push('/servers/add')),
               ),
               PadLeft(
                 10,
@@ -203,7 +221,11 @@ class _ServerListPageState extends State<ServerListPage> {
                         scale: 1.04,
                         onPressed: () => _open(s),
                         onLongPress: () => _menu(s),
-                        onKey: (n, e) => KeyEventResult.ignored,
+                        onKey: (_, e) {
+                          if (e.logicalKey != LogicalKeyboardKey.contextMenu) return KeyEventResult.ignored;
+                          if (e is KeyDownEvent) unawaited(_menu(s));
+                          return KeyEventResult.handled;
+                        },
                         semanticLabel: s.title,
                         builder: (c, f) => Container(
                           padding: const EdgeInsets.all(14),

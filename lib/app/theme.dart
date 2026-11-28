@@ -210,6 +210,11 @@ m.ThemeData buildMaterialTheme(Palette p) => p.flex.toTheme.copyWith(scaffoldBac
 abstract final class Tv {
   static const safeH = 48.0;
   static const safeV = 27.0;
+  static EdgeInsets overscan(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    return EdgeInsets.symmetric(horizontal: (size.width * .05).clamp(safeH, double.infinity), vertical: (size.height * .05).clamp(safeV, double.infinity));
+  }
+
   static const gap = 16.0;
   static const gapSmall = 8.0;
   static const gapLarge = 24.0;
@@ -270,13 +275,14 @@ FluentThemeData buildFluentTheme(Palette p) {
 
 /// Inherited palette so widgets don't depend on FluentTheme internals.
 class PaletteScope extends InheritedWidget {
-  const PaletteScope({required this.palette, required this.cardLevel, required this.focusBorder, required super.child, super.key});
+  const PaletteScope({required this.palette, required this.cardLevel, required this.focusBorder, this.resolutionStyle = 'short', required super.child, super.key});
   final Palette palette;
   final int cardLevel;
   final bool focusBorder;
+  final String resolutionStyle;
   static PaletteScope of(BuildContext c) => c.dependOnInheritedWidgetOfExactType<PaletteScope>()!;
   @override
-  bool updateShouldNotify(PaletteScope old) => old.palette != palette || old.cardLevel != cardLevel || old.focusBorder != focusBorder;
+  bool updateShouldNotify(PaletteScope old) => old.palette != palette || old.cardLevel != cardLevel || old.focusBorder != focusBorder || old.resolutionStyle != resolutionStyle;
 }
 
 extension PaletteX on BuildContext {

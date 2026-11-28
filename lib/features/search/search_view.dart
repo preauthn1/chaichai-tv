@@ -55,7 +55,7 @@ class _SearchViewState extends State<SearchView> {
   List<AggregateHit>? _hits;
   bool _busy = false;
   String _last = '';
-  StreamSubscription<String>? _phoneSub;
+  int _queryGeneration = 0;
 
   AppState get app => widget.app;
   bool get _agg => widget.aggregate ?? app.settings.b('aggregate.inSearch');
@@ -64,11 +64,6 @@ class _SearchViewState extends State<SearchView> {
   void initState() {
     super.initState();
     _ctrl.addListener(_onChanged);
-    _phoneSub = widget.svc.console.searchInput.listen((q) {
-      if (!mounted) return;
-      _ctrl.text = q;
-      unawaited(_search(q));
-    });
     if (widget.initialQuery != null && widget.initialQuery!.isNotEmpty) {
       _ctrl.text = widget.initialQuery!;
       unawaited(_search(widget.initialQuery!));
@@ -77,7 +72,6 @@ class _SearchViewState extends State<SearchView> {
 
   @override
   void dispose() {
-    _phoneSub?.cancel();
     _deb.dispose();
     _ctrl.dispose();
     super.dispose();
@@ -97,7 +91,9 @@ class _SearchViewState extends State<SearchView> {
   Future<void> _search(String q) async {
     q = q.trim();
     if (q.isEmpty) return;
+    final generation = ++_queryGeneration;
     await app.memory.addSearch(q);
+    if (!mounted || generation != _queryGeneration) return;
     setState(() {
       _busy = true;
       _results = null;
@@ -106,15 +102,16 @@ class _SearchViewState extends State<SearchView> {
     try {
       if (_agg) {
         final hits = await AggregateSearch(app).search(q);
-        if (mounted) setState(() => _hits = AggregateSearch.sort(hits, app.settings.s('aggregate.sort'), [for (final s in app.servers.servers) s.id]));
+        if (mounted && generation == _queryGeneration) setState(() => _hits = AggregateSearch.sort(hits, app.settings.s('aggregate.sort'), [for (final s in app.servers.servers) s.id]));
       } else {
         final r = await app.client!.search(q);
-        if (mounted) setState(() => _results = r);
+        if (mounted && generation == _queryGeneration) setState(() => _results = r);
       }
     } catch (e) {
+      if (!mounted || generation != _queryGeneration) return;
       app.toast('搜索失败：$e', error: true);
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted && generation == _queryGeneration) setState(() => _busy = false);
     }
   }
 
@@ -137,10 +134,20 @@ class _SearchViewState extends State<SearchView> {
                   Row(
                     children: [
                       Expanded(
-                        child: TvButton(label: '搜索', icon: FluentIcons.search, primary: true, onPressed: () => _search(_ctrl.text)),
+                        child: TvButton(label: '搜索', autofocus: widget.aggregate == true, icon: FluentIcons.search, primary: true, onPressed: () => _search(_ctrl.text)),
                       ),
                       const SizedBox(width: 8),
-                      TvButton(label: '扫码输入', icon: FluentIcons.q_r_code, onPressed: () => context.push('/phone?purpose=search')),
+                      TvButton(
+                        label: '扫码输入',
+                        icon: FluentIcons.q_r_code,
+                        onPressed: () async {
+                          final q = await context.push<String>('/phone?purpose=search');
+                          if (q != null && mounted) {
+                            _ctrl.text = q;
+                            await _search(q);
+                          }
+                        },
+                      ),
                     ],
                   ),
                   if (_suggest.isNotEmpty) ...[
@@ -168,6 +175,7 @@ class _SearchViewState extends State<SearchView> {
                             compact: true,
                             onPressed: () async {
                               await app.memory.clearSearch();
+                              if (!mounted) return;
                               setState(() {});
                             },
                           ),

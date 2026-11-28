@@ -46,15 +46,16 @@ class _PhonePageState extends State<PhonePage> {
     _c.purpose = widget.purpose;
     unawaited(_boot());
     // A search typed on the phone while this page is open should land on the search tab.
-    if (widget.purpose == 'search') {
-      _search = _c.searchInput.listen((q) {
-        if (mounted) context.go('/home?tab=search&q=${Uri.encodeQueryComponent(q)}');
+    if (widget.purpose == 'search' || widget.purpose == 'danmaku') {
+      _search = (widget.purpose == 'search' ? _c.searchInput : _c.danmakuSearchInput).listen((q) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) context.pop(q);
       });
     }
   }
 
   Future<void> _boot() async {
     if (!_c.running) await _c.start();
+    if (!mounted) return;
     _c.refreshPairCode();
     _sessionsAtOpen = _c.sessionCount.value;
     if (mounted) setState(() => _starting = false);

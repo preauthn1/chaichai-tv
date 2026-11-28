@@ -138,9 +138,9 @@ class _ServerEditPageState extends State<ServerEditPage> {
           ],
         ),
       ),
-      actions: (c) => [TvButton(label: '保存', primary: true, onPressed: () => Navigator.of(c).pop(true)), TvButton(label: '取消', onPressed: () => Navigator.of(c).pop(false))],
+      actions: (c) => [TvButton(label: '保存', primary: true, onPressed: () => Navigator.of(c).pop(true)), TvButton(label: '取消', autofocus: true, onPressed: () => Navigator.of(c).pop(false))],
     );
-    if (ok == true && addr.text.trim().isNotEmpty) {
+    if (mounted && ok == true && addr.text.trim().isNotEmpty) {
       final e = Endpoint.normalize(_protocol, addr.text, int.tryParse(_port.text) ?? 8096, '');
       final r = BackupRoute(id: edit?.id, alias: alias.text.trim().isEmpty ? '备用线路' : alias.text.trim(), protocol: e.protocol, host: e.host, port: e.port, path: e.path, directOnly: direct);
       setState(() {
@@ -191,7 +191,7 @@ class _ServerEditPageState extends State<ServerEditPage> {
             children: [
               Text(_orig == null ? '添加服务器' : '编辑服务器', style: context.type.titleLarge),
               const Spacer(),
-              TvButton(label: '用手机填写', icon: FluentIcons.q_r_code, onPressed: () => context.push('/phone?purpose=server${_orig == null ? '' : '&id=${_orig.id}'}')),
+              TvButton(label: '用手机填写', autofocus: true, icon: FluentIcons.q_r_code, onPressed: () => context.push('/phone?purpose=server${_orig == null ? '' : '&id=${_orig.id}'}')),
             ],
           ),
           const SizedBox(height: Tv.gap),
@@ -226,14 +226,7 @@ class _ServerEditPageState extends State<ServerEditPage> {
                             ],
                           ),
                           const SizedBox(height: 12),
-                          TvField(
-                            label: '服务器地址',
-                            controller: _addr,
-                            nativeInput: _native,
-                            placeholder: '192.168.1.10 或 https://emby.example.com',
-                            keyboardType: TextInputType.url,
-                            autofocus: _orig == null,
-                          ),
+                          TvField(label: '服务器地址', controller: _addr, nativeInput: _native, placeholder: '192.168.1.10 或 https://emby.example.com', keyboardType: TextInputType.url),
                           const SizedBox(height: 12),
                           Row(
                             children: [

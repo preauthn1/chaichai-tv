@@ -31,7 +31,7 @@ class AggregatePage extends StatelessWidget {
                 const SizedBox(width: 12),
                 Text('在 $n 个已登录服务器中搜索', style: context.type.caption),
                 const Spacer(),
-                TvButton(label: '返回服务器列表页', compact: true, onPressed: () => context.go('/servers')),
+                TvButton(autofocus: n == 0, label: '返回服务器列表页', compact: true, onPressed: () => context.go('/servers')),
               ],
             ),
           ),

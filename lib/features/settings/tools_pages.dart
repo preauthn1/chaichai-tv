@@ -214,6 +214,7 @@ class _BackupPageState extends State<BackupPage> {
               const SizedBox(height: 12),
               TvButton(
                 label: '清除缓存',
+                autofocus: !configured,
                 onPressed: _busy
                     ? null
                     : () => _run(() async {
