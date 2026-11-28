@@ -70,6 +70,9 @@ class AppState extends ChangeNotifier {
   }
 
   void _onServers() {
+    final known = servers.servers.map((s) => s.id).toSet();
+    _lastUnauthorized.removeWhere((id, _) => !known.contains(id));
+    homeCache.clear();
     final key = _keyFor(servers.active);
     if (key != _clientKey) _dropClient();
     _notify();
@@ -79,7 +82,9 @@ class AppState extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  void toast(String msg, {bool error = false}) => toasts.value = Toast(redactCredentials(msg), error: error);
+  void toast(String msg, {bool error = false}) {
+    if (!_disposed) toasts.value = Toast(redactCredentials(msg), error: error);
+  }
 
   // ---------- appearance ----------
   Palette get palette => Palette.resolve(
@@ -203,11 +208,13 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> logout(ServerConfig s) async {
+    final c = clientFor(s);
     try {
-      final c = clientFor(s);
       await c.logout();
+    } catch (_) {
+    } finally {
       c.close();
-    } catch (_) {}
+    }
     await servers.upsert(s.copyWith(clearSession: true));
   }
 
@@ -231,6 +238,8 @@ class AppState extends ChangeNotifier {
 
   /// Lightweight in-memory cache for the home screen, keyed by server id.
   final homeCache = <String, Object>{};
+  MediaItem? preloadedEpisode;
+  String? preloadServer;
 
   // ---------- danmaku ----------
   List<DanmakuSource> get danmakuSources {

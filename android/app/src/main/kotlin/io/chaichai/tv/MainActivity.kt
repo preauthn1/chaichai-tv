@@ -2,6 +2,7 @@ package io.chaichai.tv
 
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.wifi.WifiManager
 import android.net.TrafficStats
 import android.os.Build
 import android.os.Handler
@@ -9,6 +10,9 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.system.Os
+import android.view.ViewTreeObserver
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -18,6 +22,7 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.yaml.snakeyaml.DumperOptions
@@ -40,7 +45,20 @@ import org.yaml.snakeyaml.representer.Representer
  * no system proxy are ever touched.
  */
 class MainActivity : FlutterActivity() {
+    // The EditText is mounted only after Flutter receives a full OK press.
+    private val imeFocus = ViewTreeObserver.OnGlobalFocusChangeListener { _, view ->
+        if (view is EditText) view.post {
+            if (view.hasFocus()) getSystemService(InputMethodManager::class.java)?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.decorView.viewTreeObserver.addOnGlobalFocusChangeListener(imeFocus)
+    }
+
     private val worker = Executors.newSingleThreadExecutor()
+    private var multicastLock: WifiManager.MulticastLock? = null
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var core: java.lang.Process? = null
 
@@ -54,6 +72,13 @@ class MainActivity : FlutterActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         MethodChannel(messenger, "io.chaichai.tv/system").setMethodCallHandler { call, result ->
             when (call.method) {
+                "setDlnaMulticast" -> try {
+                    if (call.arguments == true && multicastLock == null) {
+                        val wifi = applicationContext.getSystemService(WifiManager::class.java)
+                        multicastLock = wifi?.createMulticastLock("chaichai-dlna")?.apply { setReferenceCounted(false); acquire() }
+                    } else if (call.arguments != true) releaseMulticast()
+                    result.success(true)
+                } catch (_: Exception) { result.success(false) }
                 "rxBytes" -> result.success(TrafficStats.getUidRxBytes(Process.myUid()))
                 "abi" -> result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
                 "installApk" -> try {
@@ -174,7 +199,8 @@ class MainActivity : FlutterActivity() {
             nestingDepthLimit = 50
             codePointLimit = 1024 * 1024
         }
-        val doc = try { Yaml(SafeConstructor(opts)).load<Any?>(yaml) } catch (_: Exception) { error("YAML 格式不正确、含重复键或超出解析限制") }
+        val dump = DumperOptions().apply { defaultFlowStyle = DumperOptions.FlowStyle.BLOCK; isAllowUnicode = true; width = 4096 }
+        val doc = try { Yaml(SafeConstructor(opts), Representer(dump), dump, opts).load<Any?>(yaml) } catch (_: Exception) { error("YAML 格式不正确、含重复键或超出解析限制") }
         require(doc is Map<*, *> && doc.keys.all { it is String }) { "配置根节点必须为 YAML 映射" }
         // Keep outbound policy only. Newly introduced core inbounds must stay opt-in here.
         val outbound = setOf("mode", "ipv6", "log-level", "geo-auto-update", "geodata-mode",
@@ -197,17 +223,17 @@ class MainActivity : FlutterActivity() {
         val ips = (systemDns() + listOf("223.5.5.5", "119.29.29.29", "1.1.1.1")).distinct()
         m["dns"] = mapOf("enable" to true, "ipv6" to false, "default-nameserver" to ips,
             "nameserver" to ips, "proxy-server-nameserver" to ips)
-        val dump = DumperOptions().apply { defaultFlowStyle = DumperOptions.FlowStyle.BLOCK; isAllowUnicode = true; width = 4096 }
-        return Yaml(Representer(dump), dump).dump(m)
+        return Yaml(dump).dump(m)
     }
 
     private fun validate(call: MethodCall): Map<String, Any?> {
         val yaml = call.argument<String>("yaml") ?: error("yaml required")
         val c = verifiedCore()
         val f = File(root(), "candidate.yaml")
-        f.writeText(enforce(yaml, freePort(), File(root(), "validate.sock"), "validate", "u", "p"))
-        val r = run(c, listOf("-d", root().absolutePath, "-t", "-f", f.absolutePath), 60_000)
-        f.delete()
+        val r = try {
+            f.writeText(enforce(yaml, freePort(), File(root(), "validate.sock"), UUID.randomUUID().toString(), UUID.randomUUID().toString(), UUID.randomUUID().toString()))
+            run(c, listOf("-d", root().absolutePath, "-t", "-f", f.absolutePath), 60_000)
+        } finally { f.delete() }
         return mapOf("ok" to (r.exit == 0), "output" to if (r.exit == 0) "校验通过" else "配置无效")
     }
 
@@ -232,25 +258,40 @@ class MainActivity : FlutterActivity() {
         val ctl = File(root(), "controller.sock").also { it.delete() }
         val cfg = File(root(), "config.yaml")
         val tmp = File(root(), "config.tmp")
-        tmp.writeText(enforce(yaml, mixed, ctl, secret, user, pass))
-        val check = run(c, listOf("-d", root().absolutePath, "-t", "-f", tmp.absolutePath), 60_000)
-        if (check.exit != 0) { tmp.delete(); return mapOf("running" to false, "output" to "配置无效", "version" to version) }
-        Os.rename(tmp.absolutePath, cfg.absolutePath)
-        val log = File("/dev/null")
+        try {
+            tmp.writeText(enforce(yaml, mixed, ctl, secret, user, pass))
+            val check = run(c, listOf("-d", root().absolutePath, "-t", "-f", tmp.absolutePath), 60_000)
+            if (check.exit != 0) return mapOf("running" to false, "output" to "配置无效", "version" to version)
+            Os.rename(tmp.absolutePath, cfg.absolutePath)
+        } finally { tmp.delete() }
         File(root(), "core.log").delete()
-        val p = ProcessBuilder(listOf(c.absolutePath, "-d", root().absolutePath, "-f", cfg.absolutePath))
-            .directory(root()).redirectErrorStream(true).redirectOutput(log).start()
+        val builder = ProcessBuilder(listOf(c.absolutePath, "-d", root().absolutePath, "-f", cfg.absolutePath))
+            .directory(root()).redirectErrorStream(true)
+        if (Build.VERSION.SDK_INT >= 26) builder.redirectOutput(File("/dev/null"))
+        val p = try { builder.start() } catch (e: Exception) { cfg.delete(); throw e }
+        if (Build.VERSION.SDK_INT < 26) {
+            kotlin.concurrent.thread(isDaemon = true, name = "mihomo-output") {
+                try { p.inputStream.use { input -> val buf = ByteArray(4096); while (input.read(buf) != -1) {} } } catch (_: java.io.IOException) {}
+            }
+        }
         core = p
         Thread.sleep(400)
         val alive = try { p.exitValue(); false } catch (_: IllegalThreadStateException) { true }
         if (!alive) {
-            core = null
+            stopCore()
             return mapOf("running" to false, "output" to "核心提前退出", "version" to version)
         }
         return mapOf("running" to true, "mixedPort" to mixed, "controllerPath" to ctl.absolutePath, "version" to version, "abi" to abi())
     }
 
+    private fun releaseMulticast() {
+        multicastLock?.let { if (it.isHeld) it.release() }
+        multicastLock = null
+    }
+
     override fun onDestroy() {
+        window.decorView.viewTreeObserver.removeOnGlobalFocusChangeListener(imeFocus)
+        releaseMulticast()
         worker.execute { stopCore() }
         worker.shutdown()
         super.onDestroy()

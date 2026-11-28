@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/app_state.dart';
+import '../../app/redaction.dart';
 import '../../data/emby/emby_client.dart';
 
 const mihomoVersion = 'v1.19.34';
@@ -30,7 +31,8 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
   String? _secret, _proxyUser, _proxyPass;
 
   @override
-  int? get httpPort => running ? _mixedPort : null;
+  int? get httpPort => running && _ready ? _mixedPort : null;
+  bool _ready = false;
   @override
   String? get proxyUser => _proxyUser;
   @override
@@ -57,7 +59,7 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
 
   String _lastKey = '';
   String get _networkKey =>
-        '${app.settings.s('net.mode')}|${app.settings.s('proxy.protocol')}|${app.settings.s('proxy.host')}|${app.settings.i('proxy.port')}|${app.settings.s('proxy.username')}|${app.settings.s('proxy.password')}|${app.settings.s('mihomo.mode')}';
+      '${app.settings.s('net.mode')}|${app.settings.s('proxy.protocol')}|${app.settings.s('proxy.host')}|${app.settings.i('proxy.port')}|${app.settings.s('proxy.username')}|${app.settings.s('proxy.password')}|${app.settings.s('mihomo.mode')}|${app.settings.b('proxy.bypassLan')}';
   void _onSettings() {
     final key = _networkKey;
     if (key == _lastKey) return;
@@ -132,12 +134,15 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     }
     buf
       ..writeln('rules:')
-      ..writeln('  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve')
-      ..writeln('  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve')
-      ..writeln('  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve')
-      ..writeln('  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve')
-      ..writeln('  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve')
-      ..writeln('  - MATCH,节点选择');
+      ..writeln('  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve');
+    if (s.b('proxy.bypassLan')) {
+      buf
+        ..writeln('  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve')
+        ..writeln('  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve')
+        ..writeln('  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve')
+        ..writeln('  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve');
+    }
+    buf.writeln('  - MATCH,节点选择');
     return buf.toString();
   }
 
@@ -152,6 +157,8 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
   Future<void> start() => _enqueue(_start);
 
   Future<void> _start() async {
+    running = false;
+    _ready = false;
     error = null;
     try {
       final yaml = source == 'yaml' && customYaml.isNotEmpty && !(app.settings.s('net.mode') == 'proxy' && app.settings.s('proxy.protocol') == 'socks5') ? customYaml : _generated();
@@ -181,6 +188,7 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
           await _stop();
           throw StateError('无法连接 mihomo 控制接口');
         }
+        _ready = true;
         // http providers load in the background; give the first pull a moment so the
         // node list is populated when the page re-reads.
         for (var i = 0; i < 20; i++) {
@@ -194,14 +202,21 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
       }
     } on PlatformException catch (e) {
       running = false;
-      error = e.message;
+      error = redactCredentials(e.message ?? '核心启动失败');
     } catch (e) {
       running = false;
-      error = '$e';
+      error = redactCredentials('$e');
     }
     notifyListeners();
     // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
     app.notifyListeners();
+  }
+
+  Future<void> shutdown() async {
+    app.settings.removeListener(_onSettings);
+    await _pending;
+    if (running) await stop();
+    dispose();
   }
 
   Future<void> stop() => _enqueue(_stop);
@@ -253,9 +268,11 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     final pathToSocket = _controllerPath;
     if (!running || pathToSocket == null) throw StateError('mihomo 未运行');
     final dio = d.Dio(d.BaseOptions(baseUrl: 'http://localhost', connectTimeout: const Duration(seconds: 3), receiveTimeout: timeout, validateStatus: (_) => true));
-    dio.httpClientAdapter = IOHttpClientAdapter(createHttpClient: () => HttpClient()
-      ..findProxy = ((_) => 'DIRECT')
-      ..connectionFactory = (_, _, _) => Socket.startConnect(InternetAddress(pathToSocket, type: InternetAddressType.unix), 0));
+    dio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () => HttpClient()
+        ..findProxy = ((_) => 'DIRECT')
+        ..connectionFactory = (_, _, _) => Socket.startConnect(InternetAddress(pathToSocket, type: InternetAddressType.unix), 0),
+    );
     try {
       final r = await dio.request(
         path,

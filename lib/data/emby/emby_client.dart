@@ -29,6 +29,7 @@ class OutboundProxy {
     if (port == 0) throw StateError('所选代理未就绪，请先启动代理再重试');
     return 'PROXY $host:$port';
   }
+
   String get url => '$scheme://${username != null ? '${Uri.encodeComponent(username!)}:${Uri.encodeComponent(password ?? '')}@' : ''}$host:$port';
 }
 
@@ -58,8 +59,9 @@ String apiBaseUrl(String baseUrl, ServerType type) {
 String tokenParam(ServerType t) => t == ServerType.jellyfin ? 'ApiKey' : 'api_key';
 
 HttpClient appHttpClient({required bool trustAll, OutboundProxy? proxy, Duration connect = const Duration(seconds: 15)}) {
+  final route = proxy?.pac ?? 'DIRECT';
   final c = HttpClient()..connectionTimeout = connect;
-  c.findProxy = (_) => proxy?.pac ?? 'DIRECT';
+  c.findProxy = (_) => route;
   if (trustAll) c.badCertificateCallback = (_, _, _) => true;
   if (proxy != null) {
     if (proxy.username != null) {
@@ -86,7 +88,7 @@ Dio buildDio({required bool trustAll, OutboundProxy? proxy, String? baseUrl, Dur
   return dio;
 }
 
-const _cardFields = 'PrimaryImageAspectRatio,BasicSyncInfo,ProductionYear,PremiereDate,CommunityRating,ChildCount,UserData';
+const _cardFields = 'MediaSources,PrimaryImageAspectRatio,BasicSyncInfo,ProductionYear,PremiereDate,CommunityRating,ChildCount,UserData';
 const _listFields = 'BasicSyncInfo,CanDelete,PrimaryImageAspectRatio,ProductionYear,PremiereDate,CommunityRating,ChildCount,UserData,SeriesName,ParentIndexNumber,IndexNumber,SeriesId,RunTimeTicks';
 const detailFields =
     'Guid,PresentationUniqueKey,MediaSources,MediaStreams,Path,Size,Bitrate,RunTimeTicks,Container,Overview,Genres,Studios,CommunityRating,OfficialRating,People,BasicSyncInfo,SeriesName,SeasonName,IndexNumber,IndexNumberEnd,ParentIndexNumber,ParentId,SeriesId,SeasonId,CollectionType,LocationType,ChildCount,ProviderIds,DateCreated,DisplayOrder,UserData,Chapters,PremiereDate,ProductionYear,Taglines,RemoteTrailers';
@@ -107,9 +109,11 @@ enum LibrarySort {
 
 /// Thin, typed wrapper over the Emby REST API used by the app.
 class EmbyClient {
-  EmbyClient({required this.server, required this.deviceId, required this.appVersion, this.proxy, ServerType? type}) : type = type ?? server.serverType ?? ServerType.emby {
-    _dio = buildDio(trustAll: server.trustAllCerts, proxy: proxy, baseUrl: apiBase);
-    _dio.interceptors.add(
+  EmbyClient({required this.server, required this.deviceId, required this.appVersion, this.proxy, ServerType? type}) : type = type ?? server.serverType ?? ServerType.emby;
+
+  Dio _createDio() {
+    final dio = buildDio(trustAll: server.trustAllCerts, proxy: proxy, baseUrl: apiBase);
+    dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (o, h) {
           o.followRedirects = false;
@@ -119,13 +123,15 @@ class EmbyClient {
         },
       ),
     );
+    return dio;
   }
 
   final ServerConfig server;
   final String deviceId, appVersion;
   final OutboundProxy? proxy;
   final ServerType type;
-  late final Dio _dio;
+  Dio? _transport;
+  bool _closed = false;
 
   static final StreamController<ServerConfig> _unauthorized = StreamController.broadcast();
   static Stream<ServerConfig> get unauthorized => _unauthorized.stream;
@@ -138,17 +144,20 @@ class EmbyClient {
   String get authorization => embyAuthHeader(token: token, deviceId: deviceId, version: appVersion);
   Map<String, String> get mediaHeaders => {
     'User-Agent': userAgent,
-    if (type == ServerType.jellyfin) 'Authorization': authorization
-    else ...{'X-Emby-Authorization': authorization, if (token.isNotEmpty) 'X-Emby-Token': token},
+    if (type == ServerType.jellyfin) 'Authorization': authorization else ...{'X-Emby-Authorization': authorization, if (token.isNotEmpty) 'X-Emby-Token': token},
   };
 
-  void close() => _dio.close(force: true);
+  void close() {
+    _closed = true;
+    _transport?.close(force: true);
+  }
 
   Future<dynamic> _req(String method, String path, {Map<String, dynamic>? query, Object? body, Duration? timeout}) async {
     final q = query == null ? null : (Map.of(query)..removeWhere((k, v) => v == null));
     Response r;
     try {
-      r = await _dio.request(
+      if (_closed) throw StateError('服务器连接已关闭');
+      r = await (_transport ??= _createDio()).request(
         path,
         queryParameters: q,
         data: body,
@@ -241,6 +250,7 @@ class EmbyClient {
     String? ids,
     String? searchTerm,
     String? years,
+    bool includeSources = false,
   }) async => QueryResult(
     _map(
       await _req(
@@ -250,7 +260,7 @@ class EmbyClient {
           'ParentId': parentId,
           'SortBy': sort.sortBy,
           'SortOrder': sort.order,
-          'Fields': _listFields,
+          'Fields': includeSources ? '$_listFields,MediaSources' : _listFields,
           'Recursive': recursive,
           'IncludeItemTypes': includeTypes,
           'EnableImageTypes': 'Primary,Backdrop,Thumb,Logo',
@@ -304,13 +314,14 @@ class EmbyClient {
       QueryResult(_map(await _req('GET', 'Users/$userId/Items', query: {'ListItemIds': id, 'IncludeItemTypes': 'BoxSet', 'Recursive': true, 'SortBy': 'SortName', 'Fields': _cardFields, 'Limit': 20})))
           .items;
 
-  Future<List<MediaItem>> byPerson(String personId, {int limit = 100}) async => QueryResult(
+  Future<QueryResult> personWorks(String personId, {int start = 0, int limit = 60}) async => QueryResult(
     _map(
       await _req(
         'GET',
         'Users/$userId/Items',
         query: {
           'PersonIds': personId,
+          'StartIndex': start,
           'Recursive': true,
           'IncludeItemTypes': 'Movie,Series',
           'SortBy': 'ProductionYear,PremiereDate,SortName',
@@ -320,7 +331,9 @@ class EmbyClient {
         },
       ),
     ),
-  ).items;
+  );
+
+  Future<List<MediaItem>> byPerson(String personId, {int limit = 100}) async => (await personWorks(personId, limit: limit)).items;
 
   Future<List<MediaItem>> search(String term, {int limit = 60}) async => QueryResult(
     _map(await _req('GET', 'Users/$userId/Items', query: {'SearchTerm': term, 'Recursive': true, 'Fields': _listFields, 'IncludeItemTypes': 'Movie,Series,Episode,BoxSet,Person', 'Limit': limit})),
@@ -382,8 +395,14 @@ class EmbyClient {
     return '${apiBase}Items/$itemId/Images/$type?${q.join('&')}';
   }
 
-  String streamUrl(String itemId, String mediaSourceId, String container, {int startTicks = 0}) {
-    final q = [if (token.isNotEmpty) '${tokenParam(type)}=${Uri.encodeQueryComponent(token)}', 'Static=true', 'MediaSourceId=${Uri.encodeQueryComponent(mediaSourceId)}', 'DeviceId=${Uri.encodeQueryComponent(deviceId)}', if (startTicks > 0) 'StartTimeTicks=$startTicks'];
+  String streamUrl(String itemId, String mediaSourceId, String container, {int startTicks = 0, bool staticFile = true}) {
+    final q = [
+      if (token.isNotEmpty) '${tokenParam(type)}=${Uri.encodeQueryComponent(token)}',
+      'Static=$staticFile',
+      'MediaSourceId=${Uri.encodeQueryComponent(mediaSourceId)}',
+      'DeviceId=${Uri.encodeQueryComponent(deviceId)}',
+      if (startTicks > 0) 'StartTimeTicks=$startTicks',
+    ];
     return '${apiBase}videos/$itemId/stream.$container?${q.join('&')}';
   }
 
@@ -412,8 +431,7 @@ class EmbyClient {
   bool ownsUrl(Uri u) {
     final base = Uri.parse(baseUrl);
     final path = base.path.replaceFirst(RegExp(r'/+$'), '');
-    return u.isScheme(base.scheme) && u.host == base.host && u.port == base.port &&
-        (u.path == path || u.path.startsWith('$path/'));
+    return u.isScheme(base.scheme) && u.host == base.host && u.port == base.port && (u.path == path || u.path.startsWith('$path/'));
   }
 
   /// Keep auth in the server URL. Player-wide headers would also reach CDN redirects.

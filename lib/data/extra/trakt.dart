@@ -20,14 +20,14 @@ class TraktService {
     final raw = app.settings.privateValue('b.trakt.token');
     if (raw == null) return null;
     try {
-      return jsonDecode(raw) as Map<String, dynamic>;
+      final data = jsonDecode(raw);
+      return data is Map<String, dynamic> ? data : null;
     } on FormatException {
       return null;
     }
   }
 
-  Future<void> _save(Map<String, dynamic>? token) =>
-      app.settings.setPrivateValue('b.trakt.token', token == null ? null : jsonEncode(token));
+  Future<void> _save(Map<String, dynamic>? token) => app.settings.setPrivateValue('b.trakt.token', token == null ? null : jsonEncode(token));
   String? get accessToken => _token?['access_token'] as String?;
   String? get username => _token?['username'] as String?;
 
@@ -38,7 +38,7 @@ class TraktService {
   }
 
   Future<Map<String, dynamic>> _call(String method, String path, {Object? body, bool auth = true}) async {
-    await _refreshIfNeeded();
+    if (auth) await _refreshIfNeeded();
     final d = _dio();
     try {
       final r = await d.request(
@@ -98,7 +98,10 @@ class TraktService {
 
   Future<void> logout() => _save(null);
 
-  Future<void> _refreshIfNeeded() async {
+  Future<void>? _refreshing;
+  Future<void> _refreshIfNeeded() => _refreshing ??= _refresh().whenComplete(() => _refreshing = null);
+
+  Future<void> _refresh() async {
     final t = _token;
     if (t == null || t['refresh_token'] == null) return;
     final exp = ((t['obtained_at'] as num?)?.toInt() ?? 0) + ((t['expires_in'] as num?)?.toInt() ?? 0);
@@ -109,7 +112,7 @@ class TraktService {
         'oauth/token',
         data: {'refresh_token': t['refresh_token'], 'client_id': clientId, 'client_secret': clientSecret, 'redirect_uri': 'urn:ietf:wg:oauth:2.0:oob', 'grant_type': 'refresh_token'},
       );
-      if (r.statusCode == 200) {
+      if (r.statusCode == 200 && _token?['refresh_token'] == t['refresh_token']) {
         final n = (r.data as Map).cast<String, dynamic>();
         n['obtained_at'] = DateTime.now().millisecondsSinceEpoch ~/ 1000;
         n['username'] = t['username'];
@@ -161,7 +164,7 @@ class TraktService {
 
   /// Returns a cloud position if it differs from local by more than the threshold.
   Future<Duration?> compareProgress(MediaItem i, Duration local) async {
-    if (!enabled || !app.settings.b('trakt.promptCloud')) return null;
+    if ((!i.isMovie && !i.isEpisode) || !enabled || !app.settings.b('trakt.promptCloud')) return null;
     final list = (await _call('GET', i.isMovie ? 'sync/playback/movies' : 'sync/playback/episodes'))['list'] as List? ?? const [];
     final ids = _ids(i);
     if (ids == null) return null;
@@ -179,7 +182,7 @@ class TraktService {
 
   /// Push local Emby played state of a finished item to history.
   Future<void> addHistory(MediaItem i) async {
-    if (!enabled || !app.settings.b('trakt.syncLocal')) return;
+    if ((!i.isMovie && !i.isEpisode) || !enabled || !app.settings.b('trakt.syncLocal')) return;
     final ids = _ids(i);
     if (ids == null) return;
     await _call(

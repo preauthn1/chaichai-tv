@@ -34,6 +34,7 @@ class DanmakuComment {
   static DanmakuComment? parse(String p, String m) {
     final parts = p.split(',');
     final t = double.tryParse(parts.isNotEmpty ? parts[0] : '') ?? 0;
+    if (!t.isFinite) return null;
     final mode = int.tryParse(parts.length > 1 ? parts[1] : '') ?? 1;
     var c = int.tryParse(parts.length > 2 ? parts[2] : '') ?? 0xFFFFFF;
     if (c == 0) c = 0xFFFFFF;
@@ -144,7 +145,7 @@ class DanmakuApi {
           animeId: (m['animeId'] as num?)?.toInt() ?? 0,
           animeTitle: '${m['animeTitle'] ?? ''}',
           episodeTitle: '${m['episodeTitle'] ?? ''}',
-          type: m['typeDescription'] as String? ?? m['type'] as String?,
+          type: (m['typeDescription'] ?? m['type'])?.toString(),
           source: source.name,
           shift: (m['shift'] as num?)?.toDouble() ?? 0,
         ),
@@ -155,7 +156,7 @@ class DanmakuApi {
     final d = await _get('api/v2/search/episodes', {'anime': anime, if (episode != null && episode.isNotEmpty) 'episode': episode});
     return [
       for (final a in ((d['animes'] as List?) ?? const []).whereType<Map>())
-        DanmakuAnime((a['animeId'] as num?)?.toInt() ?? 0, '${a['animeTitle'] ?? ''}', a['typeDescription'] as String? ?? a['type'] as String?, [
+        DanmakuAnime((a['animeId'] as num?)?.toInt() ?? 0, '${a['animeTitle'] ?? ''}', (a['typeDescription'] ?? a['type'])?.toString(), [
           for (final e in ((a['episodes'] as List?) ?? const []).whereType<Map>()) ((e['episodeId'] as num?)?.toInt() ?? 0, '${e['episodeTitle'] ?? ''}'),
         ]),
     ];
@@ -219,7 +220,9 @@ List<DanmakuComment> filterDanmaku(List<DanmakuComment> all, {required List<Stri
 /// Builds the file name used for matching ("Series S01E02.mkv" style when no path).
 String danmakuFileName({required String? path, required String name, String? seriesName, int? season, int? episode}) {
   if (path != null && path.isNotEmpty) {
-    final f = path.split(RegExp(r'[\\/]')).last;
+    final uri = Uri.tryParse(path);
+    final filePath = uri != null && (uri.scheme == 'http' || uri.scheme == 'https') ? uri.path : path;
+    final f = filePath.split(RegExp(r'[\\/]')).last;
     if (f.isNotEmpty) return f;
   }
   if (seriesName != null && episode != null) {

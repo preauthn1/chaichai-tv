@@ -70,7 +70,13 @@ class UpdateService {
       await dir.create(recursive: true);
       final f = File('${dir.path}/update.apk');
       progress.value = 0;
-      await d.download(u.apkUrl!, f.path, options: Options(validateStatus: (status) => status == 200), cancelToken: token, onReceiveProgress: (a, b) => progress.value = b > 0 ? a / b : 0);
+      await d.download(
+        u.apkUrl!,
+        f.path,
+        options: Options(validateStatus: (status) => status == 200),
+        cancelToken: token,
+        onReceiveProgress: (a, b) => progress.value = b > 0 ? a / b : 0,
+      );
       progress.value = 1;
       await systemChannel.invokeMethod('installApk', {'path': f.path});
     } finally {

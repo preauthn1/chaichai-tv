@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:uuid/uuid.dart';
 
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
 
 import '../../app/app_state.dart';
+import '../../app/services.dart' show systemChannel;
 import '../phone_config/console_server.dart';
 
 class DlnaPlayRequest {
@@ -20,6 +24,17 @@ class DlnaService {
   DlnaService(this.app);
   final AppState app;
   void Function(DlnaPlayRequest)? onPlay;
+  Future<void> Function(String action, int? value)? control;
+  Duration position = Duration.zero, duration = Duration.zero;
+  int volume = 100;
+  void playbackState(bool playing) => _state = playing ? 'PLAYING' : 'PAUSED_PLAYBACK';
+  void disconnected() {
+    control = null;
+    position = duration = Duration.zero;
+    _state = 'STOPPED';
+  }
+
+  String _time(Duration d) => [d.inHours, d.inMinutes % 60, d.inSeconds % 60].map((n) => n.toString().padLeft(2, '0')).join(':');
 
   HttpServer? _http;
   RawDatagramSocket? _ssdp;
@@ -35,8 +50,8 @@ class DlnaService {
 
   String _loadUuid() {
     var u = app.settings.prefs.getString('dlna.uuid');
-    if (u == null) {
-      u = 'uuid:${app.servers.deviceId.padRight(32, '0').substring(0, 8)}-cc7v-4dla-${DateTime.now().millisecondsSinceEpoch.toRadixString(16).padLeft(4, '0').substring(0, 4)}-${app.servers.deviceId.hashCode.toUnsigned(48).toRadixString(16).padLeft(12, '0')}';
+    if (u == null || !Uuid.isValidUUID(fromString: u.replaceFirst('uuid:', ''))) {
+      u = 'uuid:${const Uuid().v4()}';
       unawaited(app.settings.prefs.setString('dlna.uuid', u));
     }
     return u;
@@ -45,25 +60,48 @@ class DlnaService {
   String get _name => app.settings.s('dlna.name').trim().isEmpty ? '柴柴TV' : app.settings.s('dlna.name').trim();
   String get _location => 'http://$_ip:${_http!.port}/desc.xml';
 
-  Future<void> start() async {
+  Future<void> _pending = Future.value();
+  Future<void> _queue(Future<void> Function() action) {
+    final result = _pending.then((_) => action());
+    _pending = result.catchError((_) {});
+    return result;
+  }
+
+  Future<void> start() => _queue(_start);
+  Future<void> stop() => _queue(_stop);
+
+  Future<void> _start() async {
     if (running) return;
     _ip = await ConsoleServer.lanAddress();
     if (_ip == null) throw StateError('未找到局域网地址');
     _http = await shelf_io.serve(_handle, _ip!, 49152 + (_uuid.hashCode & 0x3ff), shared: false).catchError((_) => shelf_io.serve(_handle, _ip!, 0));
-    _ssdp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, _ssdpPort, reuseAddress: true, reusePort: false);
-    _ssdp!
-      ..multicastLoopback = false
-      ..joinMulticast(_group)
-      ..listen(_onDatagram);
-    _sendNotify('ssdp:alive');
-    _notify = Timer.periodic(const Duration(seconds: 60), (_) => _sendNotify('ssdp:alive'));
+    try {
+      await systemChannel.invokeMethod<bool>('setDlnaMulticast', true);
+      _ssdp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, _ssdpPort, reuseAddress: true, reusePort: false);
+      _ssdp!
+        ..multicastLoopback = false
+        ..joinMulticast(_group)
+        ..listen(_onDatagram);
+      _sendNotify('ssdp:alive');
+      _notify = Timer.periodic(const Duration(seconds: 60), (_) => _sendNotify('ssdp:alive'));
+    } catch (_) {
+      await _stop();
+      rethrow;
+    }
   }
 
-  Future<void> stop() async {
+  Future<void> _stop() async {
     _notify?.cancel();
-    if (_ssdp != null) _sendNotify('ssdp:byebye');
+    if (_ssdp != null) {
+      try {
+        _sendNotify('ssdp:byebye');
+      } on SocketException {
+        /* network already disconnected */
+      }
+    }
     _ssdp?.close();
     _ssdp = null;
+    if (_http != null) await systemChannel.invokeMethod<bool>('setDlnaMulticast', false).catchError((_) => false);
     await _http?.close(force: true);
     _http = null;
   }
@@ -158,21 +196,28 @@ ${actions.map((a) => '<action><name>${a.$1}</name><argumentList>${a.$2.map((n) =
       return Response.ok('', headers: {'SID': 'uuid:${DateTime.now().microsecondsSinceEpoch}', 'TIMEOUT': 'Second-1800'});
     }
     if (r.method != 'POST') return Response(405);
-    final body = await r.readAsString();
-    if (body.length > 256 * 1024) return Response(413);
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in r.read()) {
+      if (bytes.length + chunk.length > 256 * 1024) return Response(413);
+      bytes.add(chunk);
+    }
+    final body = utf8.decode(bytes.takeBytes(), allowMalformed: true);
     final action = (r.headers['soapaction'] ?? '').replaceAll('"', '').split('#').last;
     switch (action) {
       case 'SetAVTransportURI':
         final uri = _arg(body, 'CurrentURI')?.trim();
         final u = uri == null ? null : Uri.tryParse(uri);
-        if (u == null || !(u.scheme == 'http' || u.scheme == 'https')) return Response(500, body: 'unsupported uri');
+        if (u == null || u.host.isEmpty || !(u.scheme == 'http' || u.scheme == 'https')) return Response(500, body: 'unsupported uri');
+        if (_pendingUrl != uri && control != null) await control!('Stop', null);
         _pendingUrl = uri;
         final meta = _arg(body, 'CurrentURIMetaData') ?? '';
         _pendingTitle = RegExp(r'<dc:title>([\s\S]*?)</dc:title>').firstMatch(meta)?.group(1) ?? '投屏播放';
         _state = 'STOPPED';
         return _soap('AVTransport', action);
       case 'Play':
-        if (_pendingUrl != null) {
+        if (control != null) {
+          await control!('Play', null);
+        } else if (_pendingUrl != null && _state != 'PLAYING') {
           onPlay?.call(DlnaPlayRequest(_pendingUrl!, _pendingTitle ?? '投屏播放'));
           app.toast('收到投屏：${_pendingTitle ?? ''}');
           _state = 'PLAYING';
@@ -180,15 +225,28 @@ ${actions.map((a) => '<action><name>${a.$1}</name><argumentList>${a.$2.map((n) =
         return _soap('AVTransport', action);
       case 'Stop':
       case 'Pause':
+        await control?.call(action, null);
         _state = action == 'Stop' ? 'STOPPED' : 'PAUSED_PLAYBACK';
         return _soap('AVTransport', action);
       case 'GetTransportInfo':
         return _soap('AVTransport', action, {'CurrentTransportState': _state, 'CurrentTransportStatus': 'OK', 'CurrentSpeed': '1'});
       case 'GetPositionInfo':
-        return _soap('AVTransport', action, {'Track': '1', 'TrackDuration': '00:00:00', 'TrackURI': _pendingUrl ?? '', 'RelTime': '00:00:00', 'AbsTime': '00:00:00', 'RelCount': '0', 'AbsCount': '0'});
+        return _soap('AVTransport', action, {
+          'Track': '1',
+          'TrackDuration': _time(duration),
+          'TrackURI': _pendingUrl ?? '',
+          'RelTime': _time(position),
+          'AbsTime': _time(position),
+          'RelCount': '0',
+          'AbsCount': '0',
+        });
       case 'GetVolume':
-        return _soap('RenderingControl', action, {'CurrentVolume': '50'});
+        return _soap('RenderingControl', action, {'CurrentVolume': '$volume'});
       case 'SetVolume':
+        final value = int.tryParse(_arg(body, 'DesiredVolume') ?? '');
+        if (value == null || value < 0 || value > 100) return Response(400);
+        volume = value;
+        await control?.call(action, value);
         return _soap('RenderingControl', action);
       case 'GetProtocolInfo':
         return _soap('ConnectionManager', action, {'Source': '', 'Sink': 'http-get:*:video/*:*,http-get:*:audio/*:*,http-get:*:application/vnd.apple.mpegurl:*,http-get:*:application/x-mpegURL:*'});

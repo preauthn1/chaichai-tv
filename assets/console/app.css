@@ -231,3 +231,16 @@ input[type="range"] { accent-color: var(--action); --pico-range-border-color: #3
 input[type="range"]::-webkit-slider-runnable-track { background: #3a2e25; }
 input[type="range"]::-moz-range-track { background: #3a2e25; }
 input[type="range"]::-moz-range-progress { background: var(--action); height: 4px; }
+
+.section-picker { margin: 6px 0 10px; }
+.gap-top { margin-top: 6px; }
+.port-field { max-width: 90px; }
+label.flush { margin: 0; }
+.actions { margin-top: 12px; }
+.inline-select { width: auto; margin: 0; }
+.pair-card { max-width: 420px; }
+@media (max-width: 380px) {
+  nav.tabs button { padding-inline: 4px; }
+  article { padding-inline: var(--s-4); }
+  article > header { margin-inline: calc(-1 * var(--s-4)); }
+}

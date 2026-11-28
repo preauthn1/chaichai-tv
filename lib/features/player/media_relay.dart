@@ -44,7 +44,9 @@ class MediaProxyRelay {
     final want = base64.encode(utf8.encode('$_user:$_pass'));
     for (final l in lines.skip(1)) {
       final i = l.indexOf(':');
-      if (i > 0 && l.substring(0, i).trim().toLowerCase() == 'proxy-authorization' && RegExp(r'^Basic +', caseSensitive: false).hasMatch(l.substring(i + 1).trim()) && l.substring(i + 1).trim().split(RegExp(r' +')).last == want) return true;
+      if (i <= 0 || l.substring(0, i).trim().toLowerCase() != 'proxy-authorization') continue;
+      final auth = l.substring(i + 1).trim().split(RegExp(r' +'));
+      if (auth.length == 2 && auth.first.toLowerCase() == 'basic' && auth.last == want) return true;
     }
     return false;
   }
@@ -101,9 +103,9 @@ class MediaProxyRelay {
         // Plain http:// request: swap the relay credentials for the upstream ones.
         final kept = [
           for (final l in lines)
-            if (l.isNotEmpty && !l.toLowerCase().startsWith('proxy-authorization:')) l,
+            if (l.isNotEmpty && !RegExp(r'^(?:proxy-authorization|proxy-connection|connection):', caseSensitive: false).hasMatch(l)) l,
         ];
-        up.add(latin1.encode('${kept.join('\r\n')}\r\n$_auth\r\n'));
+        up.add(latin1.encode('${kept.join('\r\n')}\r\nConnection: close\r\n$_auth\r\n'));
         if (rest.isNotEmpty) up.add(rest);
       }
       await Future.wait([_copy(cin, up), _copy(uin, client)]);

@@ -47,7 +47,13 @@ class SettingDef {
     switch (kind) {
       case SettingKind.toggle:
         if (v is bool) return v;
-        if (v is String) return v == 'true' || v == '1';
+        if (v is String) {
+          return switch (v) {
+            'true' || '1' => true,
+            'false' || '0' => false,
+            _ => null,
+          };
+        }
         if (v is num) return v != 0;
         return null;
       case SettingKind.choice:
@@ -290,7 +296,6 @@ final settingDefs = <SettingDef>[
   SettingDef(key: 'player.reportInterval', section: 'playback', label: '进度上报间隔', kind: SettingKind.number, defaultValue: 10, min: 5, max: 60, step: 5, unit: '秒'),
   SettingDef(key: 'player.statusTextSize', section: 'playback', label: '状态文字大小', kind: SettingKind.choice, defaultValue: 'normal', options: _opts([('small', '小'), ('normal', '中'), ('large', '大')])),
   SettingDef(key: 'player.showClock', section: 'playback', label: '播放时显示时间', kind: SettingKind.toggle, defaultValue: true),
-  SettingDef(key: 'player.backTwiceExit', section: 'playback', label: '按两次返回退出播放', kind: SettingKind.toggle, defaultValue: true),
   SettingDef(key: 'player.strmDirect', section: 'playback', label: 'STRM 直连播放', kind: SettingKind.toggle, defaultValue: false, help: 'strm 文件直接打开其内部地址'),
 
   // ---------------- 版本优先级 ----------------
@@ -514,6 +519,13 @@ class Settings extends ChangeNotifier {
     if (d == null) return '未知设置项 $key';
     final v = d.coerce(value);
     if (v == null) return '「${d.label}」取值无效';
+    await _write(d, v);
+    notifyListeners();
+    return null;
+  }
+
+  Future<void> _write(SettingDef d, Object v) async {
+    final key = d.key;
     if (d.kind == SettingKind.secret) {
       await _secrets.write('s.$key', '$v');
       _secretCache[key] = v;
@@ -526,8 +538,6 @@ class Settings extends ChangeNotifier {
     } else {
       await _prefs.setString('s.$key', '$v');
     }
-    notifyListeners();
-    return null;
   }
 
   /// Validates the whole batch first, then writes; nothing is written on any error.
@@ -538,8 +548,10 @@ class Settings extends ChangeNotifier {
       if (d.coerce(e.value) == null) return '「${d.label}」取值无效';
     }
     for (final e in values.entries) {
-      await set(e.key, e.value);
+      final d = settingIndex[e.key]!;
+      await _write(d, d.coerce(e.value)!);
     }
+    if (values.isNotEmpty) notifyListeners();
     return null;
   }
 
@@ -576,7 +588,14 @@ class Settings extends ChangeNotifier {
     }
   }
 
-  Future<void> setBlob(String key, Object? v) => v == null ? _prefs.remove('b.$key') : _prefs.setString('b.$key', jsonEncode(v));
+  Future<void> setBlob(String key, Object? v, {int? maxBytes}) async {
+    final data = v == null ? null : jsonEncode(v);
+    if (data == null || (maxBytes != null && utf8.encode(data).length > maxBytes)) {
+      await _prefs.remove('b.$key');
+    } else {
+      await _prefs.setString('b.$key', data);
+    }
+  }
 }
 
 /// Secure storage facade (flutter_secure_storage on device, memory in tests).

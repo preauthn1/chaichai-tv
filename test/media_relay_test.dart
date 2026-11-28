@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:chaichai_tv/data/emby/emby_client.dart';
 import 'package:chaichai_tv/features/player/media_relay.dart';
@@ -47,9 +48,12 @@ Future<String> send(int port, String req) async {
 }
 
 void main() {
-  test('relay adds proxy credentials and only forwards allowed hosts', () async {
-    final (up, seen) = await fakeProxy('cc', 'pw');
-    final relay = await MediaProxyRelay.start(OutboundProxy(scheme: 'http', host: '127.0.0.1', port: up.port, username: 'cc', password: 'pw'));
+  test('relay authenticates the player and supplies credentials to the upstream', () async {
+    final random = Random.secure();
+    final user = random.nextInt(1 << 30).toString();
+    final pass = random.nextInt(1 << 30).toString();
+    final (up, seen) = await fakeProxy(user, pass);
+    final relay = await MediaProxyRelay.start(OutboundProxy(scheme: 'http', host: '127.0.0.1', port: up.port, username: user, password: pass));
     final port = relay.port;
     final cred = Uri.parse(relay.url).userInfo;
     final auth = 'Proxy-Authorization: Basic ${base64.encode(utf8.encode(Uri.decodeComponent(cred)))}\r\n';

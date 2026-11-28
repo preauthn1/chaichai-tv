@@ -27,7 +27,7 @@ class Endpoint {
       final up = _path(uri.path);
       final scheme = _proto(uri.scheme);
       var outPort = port;
-      if (uri.hasPort || RegExp(r':\d+$').hasMatch(h.split('://').last.split('/').first)) {
+      if (uri.hasPort || !bareIpv6 && RegExp(r':\d+$').hasMatch(h.split('://').last.split('/').first)) {
         outPort = uri.port;
       } else if (hasScheme) {
         outPort = defaultPort(scheme);

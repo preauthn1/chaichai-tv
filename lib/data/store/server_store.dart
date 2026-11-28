@@ -58,46 +58,58 @@ class ServerStore extends ChangeNotifier {
 
   Future<void> _persist() async {
     await _settings.prefs.setString('servers.v1', jsonEncode([for (final s in _servers) s.toJson(withSecrets: false)]));
-    if (_activeId != null) await _settings.prefs.setString('servers.active', _activeId!);
+    if (_activeId != null) {
+      await _settings.prefs.setString('servers.active', _activeId!);
+    } else {
+      await _settings.prefs.remove('servers.active');
+    }
     notifyListeners();
   }
 
   Future<void> _persistSecrets(ServerConfig s) => _secrets.write('server.${s.id}', jsonEncode({'password': s.password, 'userId': s.userId, 'accessToken': s.accessToken}));
 
-  Future<void> upsert(ServerConfig s) async {
+  Future<void> _pending = Future.value();
+  Future<void> _write(Future<void> Function() action) {
+    final result = _pending.then((_) => action());
+    _pending = result.catchError((_) {});
+    return result;
+  }
+
+  Future<void> upsert(ServerConfig s) => _write(() async {
+    await _persistSecrets(s);
     final i = _servers.indexWhere((e) => e.id == s.id);
     if (i < 0) {
       _servers.add(s);
     } else {
       _servers[i] = s;
     }
-    await _persistSecrets(s);
     _activeId ??= s.id;
     await _persist();
-  }
+  });
 
-  Future<void> remove(String id) async {
-    _servers.removeWhere((s) => s.id == id);
+  Future<void> remove(String id) => _write(() async {
     await _secrets.delete('server.$id');
+    await _settings.setBlob('home.snapshot.$id', null);
+    _servers.removeWhere((s) => s.id == id);
     if (_activeId == id) _activeId = _servers.firstOrNull?.id;
     await _persist();
-  }
+  });
 
-  Future<void> move(String id, int delta) async {
+  Future<void> move(String id, int delta) => _write(() async {
     final i = _servers.indexWhere((s) => s.id == id);
     final j = i + delta;
     if (i < 0 || j < 0 || j >= _servers.length) return;
     final s = _servers.removeAt(i);
     _servers.insert(j, s);
     await _persist();
-  }
+  });
 
-  Future<void> setActive(String id) async {
+  Future<void> setActive(String id) => _write(() async {
     if (_servers.any((s) => s.id == id)) {
       _activeId = id;
       await _persist();
     }
-  }
+  });
 
   ServerConfig? byId(String id) => _servers.where((s) => s.id == id).firstOrNull;
 

@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:uuid/uuid.dart';
+
 import 'package:path_provider/path_provider.dart';
 
 import '../../app/app_state.dart';
@@ -9,7 +11,7 @@ import '../../app/app_state.dart';
 class FontService {
   FontService(this.app);
   final AppState app;
-  late String dir;
+  String dir = '';
   List<File> fonts = [];
 
   static const maxBytes = 40 * 1024 * 1024;
@@ -27,17 +29,35 @@ class FontService {
     return base.isEmpty ? 'font.ttf' : base;
   }
 
-  Future<String> save(String name, List<int> bytes) async {
+  Future<String> save(String name, Stream<List<int>> stream) async {
     if (!_ok.hasMatch(name)) throw const FormatException('只支持 ttf / otf / ttc 字体');
-    if (bytes.length > maxBytes) throw const FormatException('字体文件超过 40 MB');
-    if (bytes.length < 12) throw const FormatException('字体文件无效');
-    final f = File('$dir/${_safe(name)}');
-    await f.writeAsBytes(bytes, flush: true);
-    await load();
-    return f.path.split('/').last;
+    if (dir.isEmpty) await load();
+    final out = File('$dir/${const Uuid().v4()}.part');
+    final sink = out.openWrite();
+    var size = 0;
+    try {
+      await sink.addStream(
+        stream.map((chunk) {
+          size += chunk.length;
+          if (size > maxBytes) throw const FormatException('字体文件超过 40 MB');
+          return chunk;
+        }),
+      );
+      await sink.flush();
+      await sink.close();
+      if (size < 12) throw const FormatException('字体文件无效');
+      final filename = _safe(name);
+      await out.rename('$dir/$filename');
+      await load();
+      return filename;
+    } finally {
+      await sink.close();
+      if (await out.exists()) await out.delete();
+    }
   }
 
   Future<void> delete(String name) async {
+    if (dir.isEmpty) await load();
     final f = File('$dir/${_safe(name)}');
     if (await f.exists()) await f.delete();
     if (app.settings.s('sub.font') == _safe(name)) await app.settings.set('sub.font', '');
@@ -53,6 +73,7 @@ class FontService {
   String? get selectedPath {
     final n = app.settings.s('sub.font');
     if (n.isEmpty) return null;
+    if (dir.isEmpty || !_ok.hasMatch(n) || _safe(n) != n) return null;
     final f = File('$dir/$n');
     return f.existsSync() ? f.path : null;
   }

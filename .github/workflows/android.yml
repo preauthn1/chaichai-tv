@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   analyze-test:
@@ -29,6 +29,8 @@ jobs:
       - run: node --check assets/console/app.js
 
   apk:
+    permissions:
+      contents: write
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     needs: analyze-test

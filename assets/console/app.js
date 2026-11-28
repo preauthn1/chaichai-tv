@@ -2,10 +2,11 @@
 import { html, render, useState, useEffect, useCallback, useRef } from '/vendor/preact-htm.mjs';
 
 const SESSION_KEY = 'chaichai-tv-session';
+let memorySession = null;
 const session = {
-  get: () => sessionStorage.getItem(SESSION_KEY),
-  set: v => sessionStorage.setItem(SESSION_KEY, v),
-  clear: () => sessionStorage.removeItem(SESSION_KEY),
+  get() { try { return sessionStorage.getItem(SESSION_KEY) || memorySession; } catch { return memorySession; } },
+  set(v) { memorySession = v; try { sessionStorage.setItem(SESSION_KEY, v); } catch {} },
+  clear() { memorySession = null; try { sessionStorage.removeItem(SESSION_KEY); } catch {} },
 };
 
 class ApiError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -44,8 +45,7 @@ async function pair(code) {
 }
 
 function hashParams() {
-  const h = location.hash.replace(/^#/, '');
-  return Object.fromEntries(h.split('&').filter(Boolean).map(kv => kv.split('=').map(decodeURIComponent)));
+  return Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
 }
 
 // ------------------------------------------------------------------ toast --
@@ -86,6 +86,10 @@ function SettingField({ d, value, onChange }) {
         ${d.options.map(o => html`<option value=${String(o.value)}>${o.label}</option>`)}
       </select></div>`;
   }
+  if (d.key === 'proxy.port') {
+    return html`<div class="setting"><label for=${id}>${d.label}</label>${help}
+      <input id=${id} type="number" inputmode="numeric" min=${d.min} max=${d.max} step="1" value=${value} onInput=${e => onChange(e.target.value)} /></div>`;
+  }
   if (d.kind === 'number') {
     return html`<div class="setting"><label for=${id}>${d.label} <span class="muted">${value}${d.unit ? ' ' + d.unit : ''}</span></label>${help}
       <input id=${id} type="range" min=${d.min} max=${d.max} step=${d.step || 1} value=${value} onInput=${e => onChange(Number(e.target.value))} /></div>`;
@@ -120,7 +124,7 @@ function SettingsTab({ state, reload, section }) {
     setDraft({}); await reload();
   }, '已保存到电视');
   return html`
-    <div class="row" style="margin:6px 0 10px">
+    <div class="section-picker row">
       <select value=${sec} onChange=${e => setSec(e.target.value)} class="grow" aria-label="设置分组">
         ${sections.map(s => html`<option value=${s.id}>${s.title}</option>`)}
       </select>
@@ -145,10 +149,11 @@ function ServerForm({ initial, onDone }) {
   const setRoute = (i, k, v) => set('backupRoutes', s.backupRoutes.map((r, j) => j === i ? { ...r, [k]: v } : r));
   const submit = login => run('save', async () => {
     const body = { ...s, login };
-    if (initial?.id) await api('/api/servers/' + encodeURIComponent(initial.id), { method: 'PUT', body });
-    else await api('/api/servers', { method: 'POST', body });
+    const r = await api(initial?.id ? '/api/servers/' + encodeURIComponent(initial.id) : '/api/servers',
+      { method: initial?.id ? 'PUT' : 'POST', body });
+    pushToast(r.warning || (login ? '已保存并登录' : '已保存'), r.warning ? 'bad' : 'ok');
     onDone();
-  }, login ? '已保存并登录' : '已保存');
+  });
   return html`<article>
     <header><h3>${initial?.id ? '编辑服务器' : '添加服务器'}</h3></header>
     <div class="row"><select class="grow" value=${s.protocol} onChange=${e => set('protocol', e.target.value)} aria-label="协议"><option value="http">HTTP</option><option value="https">HTTPS</option></select>
@@ -167,15 +172,15 @@ function ServerForm({ initial, onDone }) {
       ${s.backupRoutes.map((r, i) => html`<div class="route">
         <div class="row"><input class="grow" placeholder="线路名称" value=${r.alias} onInput=${e => setRoute(i, 'alias', e.target.value)} />
           <button class="small secondary outline" onClick=${() => set('backupRoutes', s.backupRoutes.filter((_, j) => j !== i))}>删除</button></div>
-        <div class="row" style="margin-top:6px"><select value=${r.protocol} onChange=${e => setRoute(i, 'protocol', e.target.value)}><option value="http">HTTP</option><option value="https">HTTPS</option></select>
+        <div class="gap-top row"><select value=${r.protocol} onChange=${e => setRoute(i, 'protocol', e.target.value)}><option value="http">HTTP</option><option value="https">HTTPS</option></select>
           <input class="grow" placeholder="地址" value=${r.host} onInput=${e => setRoute(i, 'host', e.target.value)} autocapitalize="off" />
-          <input style="max-width:90px" placeholder="端口" value=${r.port} onInput=${e => setRoute(i, 'port', Number(e.target.value) || 0)} /></div>
-        <div class="row" style="margin-top:6px"><input class="grow" placeholder="路径" value=${r.path || ''} onInput=${e => setRoute(i, 'path', e.target.value)} />
-          <label class="switch" style="margin:0"><span class="muted">仅直连</span><input type="checkbox" role="switch" checked=${!!r.directOnly} onChange=${e => setRoute(i, 'directOnly', e.target.checked)} /></label></div>
+          <input class="port-field" placeholder="端口" value=${r.port} onInput=${e => setRoute(i, 'port', Number(e.target.value) || 0)} /></div>
+        <div class="gap-top row"><input class="grow" placeholder="路径" value=${r.path || ''} onInput=${e => setRoute(i, 'path', e.target.value)} />
+          <label class="flush switch"><span class="muted">仅直连</span><input type="checkbox" role="switch" checked=${!!r.directOnly} onChange=${e => setRoute(i, 'directOnly', e.target.checked)} /></label></div>
       </div>`)}
-      <button class="small secondary" onClick=${() => set('backupRoutes', [...s.backupRoutes, { alias: '备用线路', protocol: s.protocol, host: '', port: s.port, path: '', directOnly: false }])}>新增线路</button>
+      <button class="small secondary" onClick=${() => set('backupRoutes', [...s.backupRoutes, { alias: '备用线路', protocol: s.protocol, host: '', port: Number(s.port), path: '', directOnly: false }])}>新增线路</button>
     </details>
-    <div class="row" style="margin-top:12px"><button aria-busy=${busy === 'save'} onClick=${() => submit(true)}>保存并登录</button>
+    <div class="actions row"><button aria-busy=${busy === 'save'} onClick=${() => submit(true)}>保存并登录</button>
       <button class="secondary" onClick=${() => submit(false)}>仅保存</button>
       <button class="secondary outline" onClick=${onDone}>取消</button></div>
   </article>`;
@@ -191,7 +196,7 @@ function ServersTab({ state, reload }) {
         <span class="muted">${s.displayAddress.replace(/^https?:\/\//, '')}${s.loggedIn ? ' · ' + s.username : ''}${s.backupRoutes.length ? ' · 备用 ' + s.backupRoutes.length : ''}</span></div>
       <button class="small secondary outline" aria-busy=${busy === 't' + s.id} onClick=${() => run('t' + s.id, async () => { const r = await api(`/api/servers/${encodeURIComponent(s.id)}/test`, { method: 'POST' }); pushToast(`连接成功 ${r.ms} ms · ${r.name} ${r.version}`); })}>测试</button>
       ${s.loggedIn && !s.active ? html`<button class="small secondary" onClick=${() => run('a', async () => { await api(`/api/servers/${encodeURIComponent(s.id)}/activate`, { method: 'POST' }); await reload(); }, '电视已切换')}>切换</button>` : null}
-      ${s.backupRoutes.length ? html`<select class="small" style="width:auto;margin:0" aria-label="线路" value=${s.activeBackupRouteId || ''} onChange=${e => run('r', async () => { await api(`/api/servers/${encodeURIComponent(s.id)}/route`, { method: 'POST', body: { routeId: e.target.value } }); await reload(); }, '已切换线路')}>
+      ${s.backupRoutes.length ? html`<select class="inline-select small" aria-label="线路" value=${s.activeBackupRouteId || ''} onChange=${e => run('r', async () => { await api(`/api/servers/${encodeURIComponent(s.id)}/route`, { method: 'POST', body: { routeId: e.target.value } }); await reload(); }, '已切换线路')}>
         <option value="">主线路</option>${s.backupRoutes.map(r => html`<option value=${r.id}>${r.alias}</option>`)}</select>` : null}
       <button class="small secondary" onClick=${() => setEdit(s)}>编辑</button>
       <button class="small danger" onClick=${() => confirm(`删除「${s.alias || s.host}」？此操作无法撤销。`) && run('d', async () => { await api('/api/servers/' + encodeURIComponent(s.id), { method: 'DELETE' }); await reload(); }, '已删除')}>删除</button>
@@ -211,8 +216,8 @@ function DanmakuTab({ state, reload }) {
     <p class="muted">兼容弹弹play v2 接口，例如自建 danmu_api、misaka_danmu_server。官方 api.dandanplay.net 需在设置里填写 AppId / AppSecret。</p>
     ${list.map((s, i) => html`<div class="route">
       <div class="row"><input class="grow" placeholder="名称" value=${s.name} onInput=${e => set(i, 'name', e.target.value)} />
-        <label class="switch" style="margin:0"><span class="muted">启用</span><input type="checkbox" role="switch" checked=${s.enabled} onChange=${e => set(i, 'enabled', e.target.checked)} /></label></div>
-      <input style="margin-top:6px" placeholder="https://api.example.com" value=${s.url} onInput=${e => set(i, 'url', e.target.value)} autocapitalize="off" />
+        <label class="flush switch"><span class="muted">启用</span><input type="checkbox" role="switch" checked=${s.enabled} onChange=${e => set(i, 'enabled', e.target.checked)} /></label></div>
+      <input class="gap-top" placeholder="https://api.example.com" value=${s.url} onInput=${e => set(i, 'url', e.target.value)} autocapitalize="off" />
       <div class="row">${i > 0 ? html`<button class="small secondary outline" onClick=${() => move(i, -1)}>上移</button>` : null}
         ${i < list.length - 1 ? html`<button class="small secondary outline" onClick=${() => move(i, 1)}>下移</button>` : null}
         <button class="small secondary" aria-busy=${busy === 't' + i} onClick=${() => run('t' + i, async () => { const r = await api('/api/danmaku-sources/test', { method: 'POST', body: { url: s.url } }); pushToast(`连接成功 ${r.ms} ms，搜索到 ${r.results} 条`); })}>测试连接</button>
@@ -287,19 +292,19 @@ function NodesTab({ state, reload }) {
     ${info.providers.length ? html`<p class="muted">${info.providers.map(p => `${p.name}：${p.count} 个节点`).join('　')}</p>` : null}
     ${info.nodes.length === 0
       ? html`<p class="warn" aria-busy="true">${info.hint || '正在加载节点…'}</p>`
-      : html`<div class="nodes">${info.nodes.map(n => { const d = delays[n.name] ?? n.delay; return html`<span class="node ${main && main.now === n.name ? 'now' : ''}" role="button" tabindex="0"
+      : html`<div class="nodes">${info.nodes.map(n => { const d = delays[n.name] ?? n.delay; return html`<button class="secondary node ${main && main.now === n.name ? 'now' : ''}" type="button" disabled=${!main || !main.all.some(x => x.name === n.name)}
           onClick=${() => main && run('s', async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(main.name)}`, { method: 'PUT', body: { name: n.name } }); setGroups(r.groups); }, '已切换到 ' + n.name)}>
-          ${n.name}${d ? html` <small class=${d < 300 ? 'ok' : 'warn'}>${d}ms</small>` : ''}</span>`; })}</div>`}
+          ${n.name}${d ? html` <small class=${d < 300 ? 'ok' : 'warn'}>${d}ms</small>` : ''}</button>`; })}</div>`}
   </article>
   <article><header><h3>策略组</h3></header><div class="list">${groups.map(g => html`<div><div class="meta"><strong>${g.name}</strong>
       <span class="muted">${g.selectable ? '手动' : '自动'} · ${g.empty ? '暂无节点' : (g.now || '无')}</span></div>
-      ${g.selectable && !g.empty ? html`<select class="small" style="width:auto" aria-label=${g.name} value=${g.now || ''} onChange=${e => run('s', async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(g.name)}`, { method: 'PUT', body: { name: e.target.value } }); setGroups(r.groups); }, '已切换')}>
+      ${g.selectable && !g.empty ? html`<select class="inline-select small" aria-label=${g.name} value=${g.now || ''} onChange=${e => run('s', async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(g.name)}`, { method: 'PUT', body: { name: e.target.value } }); setGroups(r.groups); }, '已切换')}>
         ${g.all.map(n => html`<option value=${n.name}>${n.name}</option>`)}</select>` : null}</div>`)}</div></article>` : null}
   <article><header><h3>自定义配置（高级）</h3></header>
     <p class="muted">粘贴完整 YAML。电视会强制改写入站设置：只保留带密码的本机监听，删除其他端口、监听器、TUN、DNS 监听和局域网访问，并先用 mihomo -t 校验。</p>
     <textarea class="code" placeholder="proxies: ..." value=${yaml} onInput=${e => setYaml(e.target.value)}></textarea>
     <div class="row"><button class="secondary" aria-busy=${busy === 'v'} onClick=${() => run('v', async () => { const r = await api('/api/mihomo/config', { method: 'POST', body: { yaml } }); pushToast(r.ok ? '校验通过' : '校验失败：' + (r.output || ''), r.ok ? 'ok' : 'bad'); })}>校验</button>
-      <button aria-busy=${busy === 'a'} onClick=${() => confirm('用这份配置启动 mihomo？') && run('a', async () => { const r = await api('/api/mihomo/config', { method: 'POST', body: { yaml, activate: true } }); if (!r.ok) throw new Error('校验失败：' + (r.output || '')); await reload(); }, '已应用')}>校验并应用</button></div>
+      <button aria-busy=${busy === 'a'} onClick=${() => confirm('用这份配置启动 mihomo？') && run('a', async () => { const r = await api('/api/mihomo/config', { method: 'POST', body: { yaml, activate: true } }); if (!r.activated) throw new Error('应用失败：' + (r.error || r.output || '')); await reload(); }, '已应用')}>校验并应用</button></div>
   </article>`;
 }
 
@@ -311,7 +316,7 @@ function FontsTab({ state, reload }) {
     const f = input.current.files[0];
     if (!f) throw new Error('请选择字体文件');
     if (f.size > 40 * 1024 * 1024) throw new Error('字体文件超过 40 MB');
-    await api('/api/fonts?name=' + encodeURIComponent(f.name), { method: 'POST', raw: await f.arrayBuffer() });
+    await api('/api/fonts?name=' + encodeURIComponent(f.name), { method: 'POST', raw: f });
     input.current.value = ''; await reload();
   }, '已导入字体');
   return html`<article><header><h3>字幕字体</h3></header>
@@ -341,8 +346,8 @@ function SyncTab({ state, reload }) {
   </article>
   <article><header><h3>本地备份文件</h3></header>
     <div class="row"><a role="button" class="secondary" href="#" onClick=${e => { e.preventDefault(); run('dl', async () => {
-      const res = await fetch('/api/backup', { headers: { authorization: 'Bearer ' + session.get() } }); const blob = await res.blob();
-      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'chaichai-tv-backup.json'; a.click(); });
+      const res = await fetch('/api/backup', { headers: { authorization: 'Bearer ' + session.get() } }); if (!res.ok) throw new Error('下载备份失败，请重新连接电视'); const blob = await res.blob();
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'chaichai-tv-backup.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); });
     }}>下载备份（不含密码）</a>
       <input type="file" accept=".json,application/json" ref=${fileRef} class="grow" />
       <button class="secondary outline" onClick=${() => run('up', async () => { const f = fileRef.current.files[0]; if (!f) throw new Error('请选择备份文件'); await api('/api/backup', { method: 'POST', body: JSON.parse(await f.text()) }); await reload(); }, '已导入')}>导入</button></div>
@@ -403,19 +408,18 @@ function Gate({ onPaired, message }) {
     const code = hashParams().pair;
     if (!code) { setMsg(message || '请用手机扫描电视上的二维码'); return; }
     const tab = hashParams().tab;
-    history.replaceState(null, '', location.pathname + (tab ? '#tab=' + tab : ''));
     setBusy(true);
-    try { await pair(code); await onPaired(); }
+    try { await pair(code); history.replaceState(null, '', location.pathname + (tab ? '#tab=' + encodeURIComponent(tab) : '')); await onPaired(); }
     catch (e) { setMsg(e.message); }
     finally { setBusy(false); }
   }, [onPaired, message]);
   useEffect(() => { attempt(); const f = () => attempt(); window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f); }, [attempt]);
-  return html`<main class="boot"><article style="max-width:420px"><img class="brand-mark" src="/icon.png" alt="柴柴TV" width="88" height="88" /><h3>柴柴TV 手机控制</h3><p aria-busy=${busy}>${busy ? '正在配对' : msg}</p>
+  return html`<main class="boot"><article class="pair-card"><img class="brand-mark" src="/icon.png" alt="柴柴TV" width="88" height="88" /><h3>柴柴TV 手机控制</h3><p aria-busy=${busy}>${busy ? '正在配对' : msg}</p>
     <p class="muted">在电视上打开「设置 › 手机控制」，<br/>或点任何「扫码」按钮，再用手机相机扫描。</p></article></main>`;
 }
 
 function App() {
-  const [ready, setReady] = useState(!!session.get());
+  const [ready, setReady] = useState(!!session.get() && !hashParams().pair);
   if (!ready) return html`<${Gate} onPaired=${() => setReady(true)} />`;
   return html`<${Console} />`;
 }

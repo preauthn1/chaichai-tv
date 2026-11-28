@@ -36,10 +36,16 @@ class NetSpeedMonitor {
     }
   }
 
+  void dispose() {
+    _t?.cancel();
+    _users = 0;
+    bytesPerSecond.dispose();
+  }
+
   Future<void> _tick() async {
     try {
       final v = await systemChannel.invokeMethod<int>('rxBytes');
-      if (v == null || v < 0) return;
+      if (_users == 0 || v == null || v < 0) return;
       if (_last != null) bytesPerSecond.value = (v - _last!).clamp(0, 1 << 40).toDouble();
       _last = v;
     } catch (_) {}
@@ -61,7 +67,7 @@ class Services {
       introOutro = IntroOutroService(app) {
     app.mihomo = mihomo;
     console.svc = this;
-    dlna.onPlay = (req) => navigate?.call('/player/dlna?url=${Uri.encodeComponent(req.url)}&title=${Uri.encodeComponent(req.title)}&t=${DateTime.now().millisecondsSinceEpoch}');
+    dlna.onPlay = (req) => playUrl(req.url, req.title, cast: true);
   }
 
   final AppState app;
@@ -79,15 +85,36 @@ class Services {
   /// Set by the root widget: pushes a route (used by DLNA and the phone console).
   void Function(String location)? navigate;
 
+  final _pushed = <String, DlnaPlayRequest>{};
+  DlnaPlayRequest? pushed(String? key) => _pushed[key];
+
+  void playUrl(String url, String title, {bool cast = false}) {
+    final key = DateTime.now().microsecondsSinceEpoch.toString();
+    _pushed[key] = DlnaPlayRequest(url, title);
+    if (_pushed.length > 8) _pushed.remove(_pushed.keys.first);
+    navigate?.call('/player/${cast ? 'dlna' : 'url'}?t=$key');
+  }
+
+  bool _started = false, _closed = false;
   Future<void> start() async {
+    if (_started || _closed) return;
+    _started = true;
     final s = app.settings;
-    if (s.s('ui.netSpeed') == 'always') netSpeed.acquire();
+    _onSettings();
     unawaited(mihomo.restore());
     if (s.b('console.autostart')) unawaited(console.start().catchError((_) {}));
-    if (s.b('dlna.enabled')) unawaited(dlna.start().catchError((_) {}));
     if (s.b('update.auto')) unawaited(update.check(silent: true).catchError((_) => null));
-    unawaited(fonts.load());
+    unawaited(fonts.load().catchError((_) {}));
     s.addListener(_onSettings);
+  }
+
+  Future<void> shutdown() async {
+    if (_closed) return;
+    _closed = true;
+    app.settings.removeListener(_onSettings);
+    update.cancel();
+    netSpeed.dispose();
+    await Future.wait([console.shutdown(), dlna.stop(), mihomo.shutdown()]);
   }
 
   bool _dlnaOn = false, _speedOn = false;

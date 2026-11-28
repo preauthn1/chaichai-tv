@@ -11,6 +11,7 @@ import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
 
 import '../../app/app_state.dart';
+import '../settings/fonts.dart';
 import '../../app/services.dart';
 import '../../app/redaction.dart';
 import '../../data/danmaku/danmaku_api.dart';
@@ -48,7 +49,6 @@ class ConsoleServer {
   DateTime _lastActivity = DateTime.now();
   static const port = 8790;
   static const _maxBodyBytes = 1024 * 1024;
-  static const _maxUploadBytes = 41 * 1024 * 1024;
   static const _maxFailureEntries = 256;
 
   final changes = ChangeNotifier();
@@ -69,7 +69,9 @@ class ConsoleServer {
   String? get pairingUrl => running && address != null && _pairCode != null ? 'http://$address:${_server!.port}/#pair=$_pairCode${purpose == null ? '' : '&tab=$purpose'}' : null;
   String? get displayUrl => running && address != null ? 'http://$address:${_server!.port}' : null;
 
+  bool _disposed = false;
   void _notify() {
+    if (_disposed) return;
     sessionCount.value = _sessions.length;
     // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
     changes.notifyListeners();
@@ -78,13 +80,20 @@ class ConsoleServer {
   static final _rng = Random.secure();
   static String _secret([int bytes = 16]) => base64Url.encode(List<int>.generate(bytes, (_) => _rng.nextInt(256))).replaceAll('=', '');
 
+  static bool isLanAddress(String host) {
+    final ip = InternetAddress.tryParse(host);
+    if (ip == null || ip.type != InternetAddressType.IPv4) return false;
+    final b = ip.rawAddress;
+    return b[0] == 10 || (b[0] == 192 && b[1] == 168) || (b[0] == 172 && b[1] >= 16 && b[1] <= 31);
+  }
+
   static Future<String?> lanAddress() async {
     final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4, includeLoopback: false);
     String? fallback;
     for (final i in interfaces) {
       for (final a in i.addresses) {
         final ip = a.address;
-        final private = ip.startsWith('192.168.') || ip.startsWith('10.') || RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(ip);
+        final private = isLanAddress(ip);
         if (private && RegExp(r'^(wlan|eth|en|wl)').hasMatch(i.name)) return ip;
         if (private) fallback ??= ip;
       }
@@ -105,6 +114,7 @@ class ConsoleServer {
     error = null;
     try {
       address = bindAddress ?? await lanAddress();
+      if (address != null && !isLanAddress(address!) && address != '127.0.0.1') throw const FormatException('需要局域网 IPv4 地址');
       if (address == null) {
         error = '未找到局域网 IPv4 地址，请确认电视已连接 Wi-Fi 或有线网络';
         _notify();
@@ -139,10 +149,20 @@ class ConsoleServer {
     final s = _server;
     _server = null;
     _sessions.clear();
+    _failures.clear();
     _pairCode = null;
     await s?.close(force: true);
     _notify();
   });
+
+  Future<void> shutdown() async {
+    await stop();
+    _disposed = true;
+    await _searchInput.close();
+    await _danmakuSearchInput.close();
+    changes.dispose();
+    sessionCount.dispose();
+  }
 
   void revokeAll() {
     _sessions.clear();
@@ -318,7 +338,7 @@ class ConsoleServer {
     for (final e in _assets.entries) {
       r.get(e.key, (Request _) async {
         final data = await rootBundle.load('assets/console/${e.value.$1}');
-        return Response.ok(data.buffer.asUint8List(), headers: {'content-type': e.value.$2});
+        return Response.ok(data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes), headers: {'content-type': e.value.$2});
       });
     }
 
@@ -390,7 +410,7 @@ class ConsoleServer {
             return {'ok': true, 'server': _serverJson(n)};
           } catch (e) {
             await app.servers.upsert(s);
-            throw ConsoleError(502, '已保存，但登录失败：$e');
+            return {'ok': true, 'server': _serverJson(s), 'warning': redactCredentials('已保存，但登录失败：$e')};
           }
         }
         await app.servers.upsert(s);
@@ -411,7 +431,7 @@ class ConsoleServer {
             return {'ok': true, 'server': _serverJson(n)};
           } catch (e) {
             await app.servers.upsert(s);
-            throw ConsoleError(502, '已保存，但登录失败：$e');
+            return {'ok': true, 'server': _serverJson(s), 'warning': redactCredentials('已保存，但登录失败：$e')};
           }
         }
         await app.servers.upsert(s);
@@ -502,9 +522,11 @@ class ConsoleServer {
       _api((req) async {
         final q = '${(await _body(req))['q'] ?? ''}'.trim();
         if (q.isEmpty || q.length > 200) throw const FormatException('关键词无效');
-        _searchInput.add(q);
-        if (!_searchInput.hasListener) svc.navigate?.call('/home?tab=search');
-        Future<void>.delayed(const Duration(milliseconds: 600), () => _searchInput.add(q));
+        if (purpose == 'search' && _searchInput.hasListener) {
+          _searchInput.add(q);
+        } else {
+          svc.navigate?.call('/home?tab=search&q=${Uri.encodeQueryComponent(q)}');
+        }
         return null;
       }),
     );
@@ -513,6 +535,7 @@ class ConsoleServer {
       _api((req) async {
         final q = '${(await _body(req))['q'] ?? ''}'.trim();
         if (q.isEmpty || q.length > 200) throw const FormatException('关键词无效');
+        if (purpose != 'danmaku' || !_danmakuSearchInput.hasListener) throw const ConsoleError(409, '请先在播放器中打开扫码搜索');
         _danmakuSearchInput.add(q);
         return null;
       }),
@@ -523,8 +546,8 @@ class ConsoleServer {
       '/api/fonts',
       _api((req) async {
         final name = req.url.queryParameters['name'] ?? '';
-        final bytes = await _bytes(req, _maxUploadBytes);
-        final saved = await svc.fonts.save(name, bytes);
+        if ((req.contentLength ?? 0) > FontService.maxBytes) throw const ConsoleError(413, '字体文件超过 40 MB');
+        final saved = await svc.fonts.save(name, req.read());
         app.toast('已导入字体 $saved');
         return {'name': saved, 'fonts': svc.fonts.names};
       }),
@@ -662,7 +685,7 @@ class ConsoleServer {
         final url = '${b['url'] ?? ''}'.trim();
         final u = Uri.tryParse(url);
         if (u == null || !(u.scheme == 'http' || u.scheme == 'https') || u.host.isEmpty) throw const FormatException('只支持 http/https 地址');
-        svc.navigate?.call('/player/url?url=${Uri.encodeComponent(url)}&title=${Uri.encodeComponent('${b['title'] ?? '手机推送'}')}&t=${DateTime.now().millisecondsSinceEpoch}');
+        svc.playUrl(url, '${b['title'] ?? '手机推送'}');
         return null;
       }),
     );
