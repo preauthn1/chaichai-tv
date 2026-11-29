@@ -32,6 +32,7 @@ class ServerListPage extends StatefulWidget {
 
 class _ServerListPageState extends State<ServerListPage> {
   final _addFocus = FocusNode();
+  final _cardFocus = <String, FocusNode>{};
   final _ping = <String, PingState>{};
 
   AppState get app => widget.app;
@@ -41,18 +42,56 @@ class _ServerListPageState extends State<ServerListPage> {
     super.initState();
     app.servers.addListener(_r);
     unawaited(_pingAll());
+    _focusCurrent();
+  }
+
+  /// Opening the list lands on the current server card. Grid children build after the
+  /// header, so the shell's fallback would otherwise pick the first header button.
+  void _focusCurrent([int attempts = 3]) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      final list = app.servers.servers;
+      if (list.isEmpty) return;
+      final id = app.servers.activeId ?? list.first.id;
+      final node = _cardFocus[id];
+      if (node?.context == null) {
+        if (attempts > 0) _focusCurrent(attempts - 1);
+        return;
+      }
+      final cur = FocusManager.instance.primaryFocus;
+      if (cur != null && _cardFocus.values.contains(cur)) return;
+      node!.requestFocus();
+    });
   }
 
   @override
   void dispose() {
     app.servers.removeListener(_r);
     _addFocus.dispose();
+    for (final n in _cardFocus.values) {
+      n.dispose();
+    }
     super.dispose();
   }
 
   void _r() {
     if (!mounted) return;
     setState(() => _ping.removeWhere((id, _) => app.servers.byId(id) == null));
+    // Removed cards still hold their nodes until the grid rebuilds; dispose afterwards.
+    final gone = [
+      for (final e in _cardFocus.entries)
+        if (app.servers.byId(e.key) == null) e,
+    ];
+    for (final e in gone) {
+      _cardFocus.remove(e.key);
+    }
+    if (gone.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        for (final e in gone) {
+          e.value.dispose();
+        }
+      });
+    }
     if (app.servers.servers.isEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && ModalRoute.of(context)?.isCurrent == true) _addFocus.requestFocus();
@@ -110,6 +149,7 @@ class _ServerListPageState extends State<ServerListPage> {
       options: [
         ('open', '进入', s.displayAddress),
         ('edit', '编辑', null),
+        ('icon', '更换图标', s.iconUrl == null ? '从图标库选择' : '已设置自定义图标'),
         if (routes.isNotEmpty) ('route', '切换线路', '当前：${s.activeRoute?.alias ?? '主线路'}'),
         ('ping', '测试连接', null),
         ('up', '上移', null),
@@ -124,6 +164,8 @@ class _ServerListPageState extends State<ServerListPage> {
         await _open(s);
       case 'edit':
         context.push('/servers/edit/${s.id}');
+      case 'icon':
+        context.push('/servers/icon/${s.id}');
       case 'route':
         final r = await pickTv<String>(
           context,
@@ -217,6 +259,7 @@ class _ServerListPageState extends State<ServerListPage> {
                       final ping = _ping[s.id] ?? const PingState(PingStatus.unknown);
                       final active = s.id == app.servers.activeId;
                       return TvFocusable(
+                        focusNode: _cardFocus.putIfAbsent(s.id, () => FocusNode(debugLabel: 'server-${s.id}')),
                         autofocus: active || (app.servers.activeId == null && i == 0),
                         scale: 1.04,
                         onPressed: () => _open(s),

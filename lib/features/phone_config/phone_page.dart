@@ -18,6 +18,7 @@ const _purposeText = {
   'fonts': '在手机上选择字体文件上传到电视。',
   'webdav': '在手机上填写 WebDAV 地址与账号，或直接备份、恢复。',
   'trakt': '在手机上填写 Trakt Client ID 与 Secret。',
+  'icons': '在手机上粘贴图标库 JSON 地址（每行一个），保存后电视的「更换图标」会立即出现。',
   'settings': '在手机上可以修改全部设置、服务器、弹幕源和节点。',
 };
 

@@ -142,6 +142,30 @@ function SettingsTab({ state, reload, section }) {
 // ------------------------------------------------------------------ servers --
 const emptyServer = { alias: '', protocol: 'http', host: '', port: 8096, path: '', username: '', password: '', note: '', iconUrl: '', trustAllCerts: false, directOnly: false, enableStrmDirectPlay: false, backupRoutes: [] };
 
+function IconPicker({ value, onPick }) {
+  const [open, setOpen] = useState(false);
+  const [libs, setLibs] = useState(null);
+  const [sel, setSel] = useState(null);
+  const [lib, setLib] = useState(null);
+  const [q, setQ] = useState('');
+  const [err, setErr] = useState(null);
+  const [limit, setLimit] = useState(120);
+  useEffect(() => { if (open && !libs) api('/api/icons/libraries').then(r => { setLibs(r.libraries); setSel(r.libraries[0]?.url); }).catch(e => setErr(e.message)); }, [open]);
+  useEffect(() => { if (!sel) return; setLib(null); setErr(null); setLimit(120);
+    api('/api/icons/library?url=' + encodeURIComponent(sel)).then(setLib).catch(e => setErr(e.message)); }, [sel]);
+  if (!open) return html`<button type="button" class="small secondary outline" onClick=${() => setOpen(true)}>从图标库选择</button>`;
+  const t = q.trim().toLowerCase();
+  const icons = lib ? lib.icons.filter(i => !t || i.name.toLowerCase().includes(t)) : [];
+  return html`<details open class="icon-picker"><summary onClick=${e => { e.preventDefault(); setOpen(false); }}>图标库（点此收起）</summary>
+    ${libs ? html`<select value=${sel} onChange=${e => setSel(e.target.value)} aria-label="图标库">${libs.map(l => html`<option value=${l.url}>${l.title}${l.note ? ' · ' + l.note : ''}</option>`)}</select>` : html`<p aria-busy="true">读取图标库列表</p>`}
+    <input type="search" placeholder="按名称过滤" value=${q} onInput=${e => { setQ(e.target.value); setLimit(120); }} />
+    ${err ? html`<p class="warn">${err}</p>` : !lib ? html`<p aria-busy="true">正在加载</p>` : html`<p class="muted">${lib.name} · ${icons.length} 个</p>
+      <div class="icon-grid">${icons.slice(0, limit).map(i => html`<button type="button" class=${'icon-cell' + (i.url === value ? ' on' : '')} title=${i.name} onClick=${() => onPick(i.url)}>
+        <img src=${i.url} alt="" loading="lazy" referrerpolicy="no-referrer" /><span>${i.name}</span></button>`)}</div>
+      ${icons.length > limit ? html`<button type="button" class="small secondary" onClick=${() => setLimit(limit + 240)}>显示更多（还有 ${icons.length - limit} 个）</button>` : ''}`}
+  </details>`;
+}
+
 function ServerForm({ initial, onDone }) {
   const [s, setS] = useState({ ...emptyServer, ...initial, password: '' });
   const [busy, run] = useAction();
@@ -163,7 +187,9 @@ function ServerForm({ initial, onDone }) {
     <div class="two"><label>用户名<input value=${s.username} onInput=${e => set('username', e.target.value)} autocapitalize="off" autocomplete="off" /></label>
       <label>密码 ${initial?.passwordSet ? html`<span class="chip">已设置</span>` : ''}<input type="password" placeholder=${initial?.passwordSet ? '保持不变' : ''} value=${s.password} onInput=${e => set('password', e.target.value)} autocomplete="off" /></label></div>
     <div class="two"><label>名称（可选）<input placeholder="例如：家里主服、走专线、朋友共享" value=${s.alias} onInput=${e => set('alias', e.target.value)} /></label>
-      <label>图标地址（可选）<input value=${s.iconUrl || ''} onInput=${e => set('iconUrl', e.target.value)} autocapitalize="off" /></label></div>
+      <label>图标地址（可选）<span class="row"><input class="grow" value=${s.iconUrl || ''} onInput=${e => set('iconUrl', e.target.value)} autocapitalize="off" />
+        ${s.iconUrl ? html`<img class="icon-preview" src=${s.iconUrl} alt="" width="40" height="40" />` : ''}</span></label></div>
+    <${IconPicker} value=${s.iconUrl} onPick=${u => set('iconUrl', u)} />
     <label>备注（可选）<input value=${s.note || ''} onInput=${e => set('note', e.target.value)} /></label>
     <label class="switch"><span>信任所有 SSL 证书（不安全）<br/><small class="muted">仅用于自签名证书</small></span><input type="checkbox" role="switch" checked=${s.trustAllCerts} onChange=${e => set('trustAllCerts', e.target.checked)} /></label>
     <label class="switch"><span>仅直连（不使用代理）</span><input type="checkbox" role="switch" checked=${s.directOnly} onChange=${e => set('directOnly', e.target.checked)} /></label>
@@ -367,7 +393,7 @@ const TABS = [
   ['servers', '服务器'], ['settings', '设置'], ['danmaku', '弹幕'], ['search', '搜索'],
   ['nodes', '节点'], ['fonts', '字体'], ['sync', '同步'],
 ];
-const PURPOSE_TAB = { settings: 'settings', server: 'servers', search: 'search', danmaku: 'danmaku', mihomo: 'nodes', fonts: 'fonts', webdav: 'sync', trakt: 'settings' };
+const PURPOSE_TAB = { settings: 'settings', server: 'servers', search: 'search', danmaku: 'danmaku', mihomo: 'nodes', fonts: 'fonts', webdav: 'sync', trakt: 'settings', icons: 'settings' };
 
 function Console() {
   const [state, setState] = useState(null);
@@ -386,7 +412,7 @@ function Console() {
   const logout = async () => { try { await api('/api/session', { method: 'DELETE' }); } catch {} session.clear(); location.reload(); };
   const body = {
     servers: html`<${ServersTab} state=${state} reload=${reload} />`,
-    settings: html`<${SettingsTab} state=${state} reload=${reload} section=${initialTab === 'trakt' ? 'trakt' : undefined} />`,
+    settings: html`<${SettingsTab} state=${state} reload=${reload} section=${initialTab === 'trakt' ? 'trakt' : initialTab === 'icons' ? 'home' : undefined} />`,
     danmaku: html`<${DanmakuTab} state=${state} reload=${reload} />`,
     search: html`<${SearchTab} />`,
     nodes: html`<${NodesTab} state=${state} reload=${reload} />`,

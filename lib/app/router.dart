@@ -15,6 +15,7 @@ import '../features/person/person_page.dart';
 import '../features/phone_config/phone_page.dart';
 import '../features/player/player_page.dart';
 import '../features/servers/server_edit_page.dart';
+import '../features/servers/server_icon_page.dart';
 import '../features/servers/server_list_page.dart';
 import '../features/settings/danmaku_sources_page.dart';
 import '../features/settings/mihomo_page.dart';
@@ -51,6 +52,10 @@ GoRouter buildRouter(AppState app, Services svc) => GoRouter(
         GoRoute(
           path: '/servers/edit/:id',
           builder: (c, s) => ServerEditPage(app: app, svc: svc, serverId: s.pathParameters['id']),
+        ),
+        GoRoute(
+          path: '/servers/icon/:id',
+          builder: (c, s) => ServerIconPage(app: app, svc: svc, serverId: s.pathParameters['id']!),
         ),
         GoRoute(
           path: '/home',
@@ -204,7 +209,10 @@ class _AppShellState extends State<AppShell> {
   void _onToast() {
     final t = widget.app.toasts.value;
     if (t == null || !mounted) return;
-    final ctx = rootNavigatorKey.currentContext ?? context;
+    // The shell's context is inside a route, hence inside the root navigator's overlay.
+    // Skip when the shell is being torn down (e.g. right after its route was popped).
+    if (Overlay.maybeOf(context, rootOverlay: true) == null) return;
+    final ctx = context;
     displayInfoBar(
       ctx,
       duration: const Duration(seconds: 4),

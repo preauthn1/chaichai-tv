@@ -179,6 +179,7 @@ final settingDefs = <SettingDef>[
   ),
 
   // ---------------- 首页 ----------------
+  SettingDef(key: 'icons.libraries', section: 'home', label: '自定义图标库', kind: SettingKind.text, defaultValue: '', multiline: true, help: '每行一个图标库 JSON 地址（http/https），会和内置图标库一起出现在「更换图标」里'),
   SettingDef(key: 'home.resume', section: 'home', label: '显示继续观看', kind: SettingKind.toggle, defaultValue: true),
   SettingDef(key: 'home.favorites', section: 'home', label: '显示收藏', kind: SettingKind.toggle, defaultValue: true),
   SettingDef(key: 'home.latestPerLibrary', section: 'home', label: '显示各媒体库最新', kind: SettingKind.toggle, defaultValue: true),

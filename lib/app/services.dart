@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show RouteObserver, ModalRoute;
 
 import '../data/extra/assrt.dart';
+import '../data/extra/icon_library.dart';
 import '../data/extra/intro_outro.dart';
 import '../data/extra/trakt.dart';
 import '../data/extra/update.dart';
@@ -55,7 +56,7 @@ class NetSpeedMonitor {
 
 /// All long-lived services, created once at startup.
 class Services {
-  Services(this.app)
+  Services(this.app, {IconLibraryService? icons})
     : console = ConsoleServer(app),
       netSpeed = NetSpeedMonitor(),
       mihomo = MihomoService(app),
@@ -65,7 +66,8 @@ class Services {
       update = UpdateService(app),
       fonts = FontService(app),
       assrt = AssrtService(app),
-      introOutro = IntroOutroService(app) {
+      introOutro = IntroOutroService(app),
+      icons = icons ?? IconLibraryService(app) {
     app.mihomo = mihomo;
     console.svc = this;
     dlna.onPlay = (req) => playUrl(req.url, req.title, cast: true);
@@ -83,6 +85,7 @@ class Services {
   final FontService fonts;
   final AssrtService assrt;
   final IntroOutroService introOutro;
+  final IconLibraryService icons;
 
   /// Set by the root widget: pushes a route (used by DLNA and the phone console).
   void Function(String location)? navigate;

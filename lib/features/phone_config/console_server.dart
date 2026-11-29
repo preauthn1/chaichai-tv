@@ -185,7 +185,8 @@ class ConsoleServer {
         'referrer-policy': 'no-referrer',
         'x-frame-options': 'DENY',
         'cache-control': 'no-store',
-        'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        'content-security-policy':
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https: http:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
       },
     );
   };
@@ -513,6 +514,33 @@ class ConsoleServer {
         } finally {
           api.close();
         }
+      }),
+    );
+
+    // ---- server icon libraries (fetched by the TV so the phone needs no CORS) ----
+    r.get(
+      '/api/icons/libraries',
+      _api(
+        (_) => {
+          'libraries': [
+            for (final s in svc.icons.sources) {'url': s.url, 'title': s.title, 'note': s.note, 'builtin': s.builtin},
+          ],
+        },
+      ),
+    );
+    r.get(
+      '/api/icons/library',
+      _api((req) async {
+        final url = req.url.queryParameters['url'] ?? '';
+        if (!svc.icons.sources.any((s) => s.url == url)) throw const ConsoleError(404, '未知的图标库');
+        final l = await svc.icons.load(url);
+        return {
+          'name': l.name,
+          'description': l.description,
+          'icons': [
+            for (final i in l.icons) {'name': i.name, 'url': i.url},
+          ],
+        };
       }),
     );
 

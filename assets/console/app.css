@@ -244,3 +244,13 @@ label.flush { margin: 0; }
   article { padding-inline: var(--s-4); }
   article > header { margin-inline: calc(-1 * var(--s-4)); }
 }
+
+/* Server icon picker */
+.icon-preview { width: 40px; height: 40px; border-radius: 10px; object-fit: contain; background: var(--hair); flex: none; }
+.icon-picker { margin: var(--s-3) 0; }
+.icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: var(--s-2); margin: var(--s-2) 0 var(--s-3); }
+.icon-cell { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px; margin: 0; min-height: 44px;
+  background: transparent; border: 1px solid var(--hair); border-radius: 12px; color: inherit; font-size: 11px; line-height: 1.2; }
+.icon-cell img { width: 56px; height: 56px; object-fit: contain; border-radius: 12px; background: rgba(255, 255, 255, .04); }
+.icon-cell span { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.icon-cell.on { border-color: var(--action); box-shadow: 0 0 0 1px var(--action) inset; }
