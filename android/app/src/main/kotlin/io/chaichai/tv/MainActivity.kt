@@ -81,6 +81,14 @@ class MainActivity : FlutterActivity() {
                 } catch (_: Exception) { result.success(false) }
                 "rxBytes" -> result.success(TrafficStats.getUidRxBytes(Process.myUid()))
                 "abi" -> result.success(Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a")
+                "caBundle" -> worker.execute {
+                    try {
+                        val path = exportCaBundle()
+                        Handler(Looper.getMainLooper()).post { result.success(path) }
+                    } catch (e: Exception) {
+                        Handler(Looper.getMainLooper()).post { result.error("ca", e.message, null) }
+                    }
+                }
                 "installApk" -> try {
                     installApk(call.argument<String>("path") ?: error("path required"))
                     result.success(true)
@@ -282,6 +290,45 @@ class MainActivity : FlutterActivity() {
             return mapOf("running" to false, "output" to "核心提前退出", "version" to version)
         }
         return mapOf("running" to true, "mixedPort" to mixed, "controllerPath" to ctl.absolutePath, "version" to version, "abi" to abi())
+    }
+
+    /**
+     * mpv's TLS (ffmpeg + mbedTLS/OpenSSL) cannot read Android's certificate store, so with
+     * verification on it trusts nothing and every https stream fails. Export the CAs the
+     * system trusts (system + user-installed, i.e. what Dart/OkHttp already use) as PEM for
+     * mpv's tls-ca-file. Regenerated when the set changes.
+     */
+    private fun exportCaBundle(): String {
+        val ks = java.security.KeyStore.getInstance("AndroidCAStore").apply { load(null) }
+        val sb = StringBuilder()
+        var n = 0
+        for (alias in ks.aliases()) {
+            val cert = ks.getCertificate(alias) as? java.security.cert.X509Certificate ?: continue
+            try { cert.checkValidity() } catch (_: Exception) { continue }
+            // FFmpeg rejects the whole file if mbedTLS cannot parse a single entry, so keep
+            // only key/signature types mbedTLS 3.x handles (RSA, NIST EC; SHA-1/2 family).
+            val key = cert.publicKey
+            val keyOk = when (key) {
+                is java.security.interfaces.RSAPublicKey -> key.modulus.bitLength() in 1024..8192
+                is java.security.interfaces.ECPublicKey -> key.params.curve.field.fieldSize in setOf(256, 384, 521)
+                else -> false
+            }
+            val sig = cert.sigAlgName.uppercase()
+            val sigOk = Regex("^SHA(1|224|256|384|512)WITH(RSA|ECDSA)$").matches(sig)
+            if (!keyOk || !sigOk) continue
+            sb.append("-----BEGIN CERTIFICATE-----\n").append(android.util.Base64.encodeToString(cert.encoded, android.util.Base64.DEFAULT)).append("-----END CERTIFICATE-----\n")
+            n++
+        }
+        if (n == 0) error("系统证书库为空")
+        val out = File(filesDir, "tls/ca-bundle.pem")
+        out.parentFile?.mkdirs()
+        val bytes = sb.toString().toByteArray()
+        if (!out.isFile || !out.readBytes().contentEquals(bytes)) {
+            val tmp = File(out.parentFile, "ca-bundle.tmp")
+            tmp.writeBytes(bytes)
+            Os.rename(tmp.absolutePath, out.absolutePath)
+        }
+        return out.absolutePath
     }
 
     private fun releaseMulticast() {

@@ -343,7 +343,20 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       } else {
         await np.setProperty('http-proxy', '');
       }
-      await np.setProperty('tls-verify', _server?.trustAllCerts == true && _client?.ownsUrl(Uri.parse(url)) == true ? 'no' : 'yes');
+      // mpv's TLS (FFmpeg + mbedTLS) cannot see Android's certificate store: with
+      // verification on and no CA file every https stream fails. Hand it the CAs Android
+      // trusts. If that export is unavailable, keep mpv's previous behaviour (no verify)
+      // rather than making all https playback fail.
+      var verify = !(_server?.trustAllCerts == true && _client?.ownsUrl(Uri.parse(url)) == true);
+      if (verify) {
+        final ca = await caBundlePath();
+        if (ca != null) {
+          await np.setProperty('tls-ca-file', ca);
+        } else {
+          verify = false;
+        }
+      }
+      await np.setProperty('tls-verify', verify ? 'yes' : 'no');
       await np.setProperty('network-timeout', '30');
       // HTTPS servers behind CDNs: let mpv reconnect instead of failing on a dropped range.
       await np.setProperty('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5');

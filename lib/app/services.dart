@@ -18,6 +18,15 @@ import 'app_state.dart';
 
 const systemChannel = MethodChannel('io.chaichai.tv/system');
 
+Future<String?>? _caBundle;
+
+/// PEM file with the CAs Android trusts, for mpv's `tls-ca-file`. Exported once per run.
+/// Null when unavailable (non-Android, export failed): mpv then keeps its own defaults.
+Future<String?> caBundlePath() => _caBundle ??= systemChannel.invokeMethod<String>('caBundle').then<String?>((v) => v).catchError((Object _) {
+  _caBundle = null;
+  return null;
+});
+
 /// Samples the app's own received bytes (TrafficStats.getUidRxBytes) once a second.
 class NetSpeedMonitor {
   final bytesPerSecond = ValueNotifier<double>(0);
