@@ -12,6 +12,7 @@ import 'package:shelf_router/shelf_router.dart';
 
 import '../../app/app_state.dart';
 import '../settings/fonts.dart';
+import '../settings/mihomo_service.dart';
 import '../../app/services.dart';
 import '../../app/redaction.dart';
 import '../../data/danmaku/danmaku_api.dart';
@@ -264,6 +265,10 @@ class ConsoleServer {
       return _err(400, e.message);
     } on ConsoleError catch (e) {
       return _err(e.status, e.message);
+    } on MihomoException catch (e) {
+      // Core-side failure (e.g. subscription pull): report it as a gateway error with
+      // the already-redacted, human-readable message.
+      return _err(502, e.message);
     } catch (e) {
       return _err(502, '$e');
     }

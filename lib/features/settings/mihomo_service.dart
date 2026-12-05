@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart' as d;
 import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
@@ -126,7 +127,9 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
         // Pull the subscription directly: through its own (still empty) group it would fail.
         ..writeln('    proxy: DIRECT')
         ..writeln('    header: {User-Agent: ["clash.meta/$mihomoVersion"]}')
-        ..writeln('    path: ./providers/sub.yaml')
+        // Cache per subscription URL: mihomo trusts a fresh cache file and skips the pull,
+        // so a shared path would keep showing the previous subscription's nodes.
+        ..writeln('    path: ./providers/sub-${sha1.convert(utf8.encode(subscription)).toString().substring(0, 12)}.yaml')
         ..writeln('    health-check: {enable: true, url: "https://www.gstatic.com/generate_204", interval: 600}')
         ..writeln('proxy-groups:')
         ..writeln('  - {name: 节点选择, type: select, use: [订阅], proxies: [自动选择, DIRECT]}')
@@ -199,6 +202,15 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
           } catch (_) {}
           await Future<void>.delayed(const Duration(milliseconds: 500));
         }
+        providerError = null;
+        // Still empty after the first pull: ask once more to learn why (mihomo only logs it).
+        try {
+          final pv = await _ctl('GET', '/providers/proxies') as Map;
+          final empty = ((pv['providers'] as Map?) ?? const {}).entries.any(
+            (e) => e.value is Map && (e.value as Map)['vehicleType'] != 'Compatible' && (((e.value as Map)['proxies'] as List?) ?? const []).isEmpty,
+          );
+          if (empty) await updateSubscription();
+        } catch (_) {}
       }
     } on PlatformException catch (e) {
       running = false;
@@ -256,12 +268,49 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     return {'ok': ok, 'output': ok ? '校验通过' : '配置未通过核心校验', 'activated': ok && activate && running, ...describe()};
   }
 
+  /// Last provider pull failure (already redacted), shown when no node is loaded.
+  String? providerError;
+
+  /// Re-pulls every subscription provider. mihomo answers 503 with the fetch error when a
+  /// pull fails; each provider is tried independently and failures are reported together.
   Future<void> updateSubscription() async {
     final p = await _ctl('GET', '/providers/proxies') as Map?;
-    final names = ((p?['providers'] as Map?) ?? const {}).keys.where((k) => k != 'default');
+    final names = [
+      for (final e in ((p?['providers'] as Map?) ?? const {}).entries)
+        if (e.value is Map && (e.value as Map)['vehicleType'] != 'Compatible') '${e.key}',
+    ];
+    if (names.isEmpty) throw const MihomoException('当前配置没有订阅（proxy-providers），无需更新');
+    final failed = <String>[];
     for (final n in names) {
-      await _ctl('PUT', '/providers/proxies/${Uri.encodeComponent('$n')}', timeout: const Duration(seconds: 40));
+      try {
+        await _ctl('PUT', '/providers/proxies/${Uri.encodeComponent(n)}', timeout: const Duration(seconds: 40));
+      } on MihomoException catch (e) {
+        failed.add(names.length == 1 ? e.message : '「$n」${e.message}');
+      }
     }
+    providerError = failed.isEmpty ? null : failed.join('；');
+    notifyListeners();
+    if (failed.isNotEmpty) throw MihomoException('订阅更新失败：$providerError');
+  }
+
+  /// Human-readable controller error. Subscription URLs carry account tokens, so any URL
+  /// in mihomo's message is reduced to scheme://host.
+  static String describeControllerError(int status, Object? data) {
+    var msg = data is Map ? '${data['message'] ?? ''}' : (data is String ? data : '');
+    msg = msg.replaceAllMapped(RegExp(r'(https?://)([^/\s"?#]+)[^\s"]*'), (m) => '${m[1]}${m[2]}');
+    msg = redactCredentials(msg.trim());
+    final hint = switch (msg) {
+      final t when t.contains('EOF') || t.contains('connection reset') => '连接被订阅服务器断开（可能被拦截或需要换网络）',
+      final t when t.contains('no such host') || t.contains('dns resolve') => '无法解析订阅域名',
+      final t when t.contains('timeout') || t.contains('deadline') => '连接订阅服务器超时',
+      final t when t.contains('x509') || t.contains('certificate') => '订阅服务器证书无效',
+      final t when RegExp(r'\b(401|403)\b').hasMatch(t) => '订阅被拒绝（链接失效或已过期）',
+      final t when RegExp(r'\b404\b').hasMatch(t) => '订阅链接不存在',
+      final t when t.contains('yaml') || t.contains('parse') || t.contains('proxies') => '订阅内容无法识别',
+      _ => null,
+    };
+    if (msg.isEmpty) return 'mihomo 返回 $status';
+    return hint == null ? msg : '$hint（$msg）';
   }
 
   Future<dynamic> _ctl(String method, String path, {Object? body, Duration timeout = const Duration(seconds: 8)}) async {
@@ -281,7 +330,7 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
       );
       final s = r.statusCode ?? 0;
       if ((s == 503 || s == 504) && path.contains('/delay?')) return {};
-      if (s >= 400) throw Exception('mihomo 返回 $s');
+      if (s >= 400) throw MihomoException(describeControllerError(s, r.data), status: s);
       return r.data;
     } finally {
       dio.close(force: true);
@@ -317,24 +366,50 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
         ],
       });
     }
-    // Plain nodes (not groups, not builtins), so the user always sees what was loaded.
-    final nodes = [
-      for (final e in all.entries)
-        if (!builtin.contains(e.key) && !['Selector', 'URLTest', 'Fallback', 'LoadBalance'].contains('${(e.value as Map)['type']}'))
-          {'name': e.key, 'type': (e.value as Map)['type'], 'delay': delayOf(e.key)},
-    ];
+    // Plain nodes. mihomo's /proxies only lists inline `proxies:`; nodes loaded from a
+    // subscription (proxy-providers) appear only under /providers/proxies, so merge both.
+    const groupTypes = ['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay'];
+    int? historyDelay(Map p) {
+      final h = p['history'] as List?;
+      return h == null || h.isEmpty ? null : ((h.last as Map)['delay'] as num?)?.toInt();
+    }
+
+    final nodes = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    void addNode(String name, Map p) {
+      if (builtin.contains(name) || groupTypes.contains('${p['type']}') || !seen.add(name)) return;
+      nodes.add({'name': name, 'type': p['type'], 'delay': historyDelay(p)});
+    }
+
+    for (final e in all.entries) {
+      if (e.value is Map) addNode(e.key, e.value as Map);
+    }
     final providers = <Map<String, dynamic>>[];
     try {
       final pv = await _ctl('GET', '/providers/proxies') as Map;
       for (final e in ((pv['providers'] as Map?) ?? const {}).entries) {
         final m = (e.value as Map).cast<String, dynamic>();
         if (m['vehicleType'] == 'Compatible') continue;
-        providers.add({'name': e.key, 'vehicle': m['vehicleType'], 'count': (m['proxies'] as List?)?.length ?? 0, 'updatedAt': m['updatedAt']});
+        final list = (m['proxies'] as List?) ?? const [];
+        for (final p in list.whereType<Map>()) {
+          addNode('${p['name']}', p);
+        }
+        providers.add({'name': e.key, 'vehicle': m['vehicleType'], 'count': list.length, 'updatedAt': m['updatedAt']});
       }
     } catch (_) {}
+    // Group members now know their protocol and last delay too.
+    final byName = {for (final n in nodes) n['name']: n};
+    for (final g in groups) {
+      for (final m in (g['all'] as List).cast<Map<String, dynamic>>()) {
+        final n = byName[m['name']];
+        if (n == null) continue;
+        m['type'] ??= n['type'];
+        m['delay'] ??= n['delay'];
+      }
+    }
     String? hint;
     if (nodes.isEmpty) {
-      hint = '尚无可用节点，请检查订阅地址及网络后更新订阅';
+      hint = providerError != null ? '订阅拉取失败：$providerError' : '尚无可用节点，请检查订阅地址及网络后更新订阅';
     }
     return {'groups': groups, 'nodes': nodes, 'providers': providers, 'hint': hint, ...describe()};
   }
@@ -366,6 +441,14 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
 
   /// Proxy URL including credentials for clients that need it inline (mpv).
   String? get proxyUrl => httpPort == null ? null : 'http://$_proxyUser:$_proxyPass@127.0.0.1:$httpPort';
+}
+
+class MihomoException implements Exception {
+  const MihomoException(this.message, {this.status});
+  final String message;
+  final int? status;
+  @override
+  String toString() => message;
 }
 
 extension MihomoProxy on MihomoService {
