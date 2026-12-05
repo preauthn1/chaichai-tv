@@ -119,8 +119,9 @@ class SettingsPage extends StatelessWidget {
 
     return SettingsFrame(
       title: '设置',
-      child: FocusScope(
-        autofocus: true,
+      // A traversal group, not a FocusScope: a nested scope traps the D-Pad, so Up from
+      // the first row could never reach the header buttons (用手机设置 / 恢复默认).
+      child: FocusTraversalGroup(
         child: SettingsList(
           platform: DevicePlatform.windows,
           darkTheme: _settingsTheme(p),
@@ -310,8 +311,9 @@ class _SettingsSectionPageState extends State<SettingsSectionPage> {
     return SettingsFrame(
       title: sec.title,
       actions: [TvButton(label: '恢复默认', compact: true, onPressed: () => _reset(defs))],
-      child: FocusScope(
-        autofocus: true,
+      // A traversal group, not a FocusScope: a nested scope traps the D-Pad, so Up from
+      // the first row could never reach the header buttons (用手机设置 / 恢复默认).
+      child: FocusTraversalGroup(
         child: SettingsList(
           platform: DevicePlatform.windows,
           darkTheme: _settingsTheme(p),
