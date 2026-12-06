@@ -329,7 +329,6 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
         options: d.Options(method: method, headers: {'Authorization': 'Bearer $_secret'}),
       );
       final s = r.statusCode ?? 0;
-      if ((s == 503 || s == 504) && path.contains('/delay?')) return {};
       if (s >= 400) throw MihomoException(describeControllerError(s, r.data), status: s);
       return r.data;
     } finally {
@@ -385,6 +384,7 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
       if (e.value is Map) addNode(e.key, e.value as Map);
     }
     final providers = <Map<String, dynamic>>[];
+    _nodeProvider.clear();
     try {
       final pv = await _ctl('GET', '/providers/proxies') as Map;
       for (final e in ((pv['providers'] as Map?) ?? const {}).entries) {
@@ -393,6 +393,7 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
         final list = (m['proxies'] as List?) ?? const [];
         for (final p in list.whereType<Map>()) {
           addNode('${p['name']}', p);
+          _nodeProvider['${p['name']}'] = '${e.key}';
         }
         providers.add({'name': e.key, 'vehicle': m['vehicleType'], 'count': list.length, 'updatedAt': m['updatedAt']});
       }
@@ -421,23 +422,91 @@ class MihomoService extends ChangeNotifier implements MihomoHook {
     await _ctl('DELETE', '/connections').catchError((_) => null);
   }
 
-  Future<Map<String, dynamic>> groupDelay(String group) async {
-    final v = await _ctl(
-      'GET',
-      '/group/${Uri.encodeComponent(group)}/delay?url=${Uri.encodeQueryComponent('https://www.gstatic.com/generate_204')}&timeout=5000',
-      timeout: const Duration(seconds: 15),
-    );
-    return {'delays': v is Map ? v : {}};
+  static const _probeUrl = 'https://www.gstatic.com/generate_204';
+  static const _probeTimeoutMs = 5000;
+
+  /// Node → provider, from the last [proxies] call. Nodes that come from a subscription are
+  /// not addressable under `/proxies/{name}` (404); they are tested via their provider.
+  final _nodeProvider = <String, String>{};
+
+  /// Latency of every node, tested concurrently. Returns name → ms, with 0 for a timeout or
+  /// failure, so the UI can show 超时 instead of silently leaving the old value.
+  Future<Map<String, int>> testAll() async {
+    if (_nodeProvider.isEmpty) await proxies();
+    final groups = await _ctl('GET', '/proxies') as Map;
+    final all = ((groups['proxies'] as Map?) ?? const {}).cast<String, dynamic>();
+    final names = <String>{..._nodeProvider.keys};
+    for (final e in all.entries) {
+      final t = '${(e.value as Map)['type']}';
+      if (!_builtin.contains(e.key) && !_groupTypes.contains(t)) names.add(e.key);
+    }
+    final out = <String, int>{for (final n in names) n: 0};
+    // One request per group tests its members in parallel inside the core.
+    final tested = <String>{};
+    await Future.wait([
+      for (final e in all.entries)
+        if (_groupTypes.contains('${(e.value as Map)['type']}') && e.key != 'GLOBAL')
+          _groupDelayRaw(e.key)
+              .then((m) {
+                m.forEach((k, v) {
+                  if (names.contains(k)) {
+                    out[k] = v;
+                    tested.add(k);
+                  }
+                });
+              })
+              .catchError((_) {}),
+    ]);
+    // Nodes outside every group: test one by one, a few at a time.
+    final rest = names.where((n) => !tested.contains(n)).toList();
+    for (var i = 0; i < rest.length; i += 8) {
+      await Future.wait([for (final n in rest.skip(i).take(8)) proxyDelay(n).then((v) => out[n] = v).catchError((_) => 0)]);
+    }
+    return out;
   }
 
-  Future<Map<String, dynamic>> proxyDelay(String name) async {
-    final v = await _ctl(
-      'GET',
-      '/proxies/${Uri.encodeComponent(name)}/delay?url=${Uri.encodeQueryComponent('https://www.gstatic.com/generate_204')}&timeout=5000',
-      timeout: const Duration(seconds: 10),
-    );
-    return {'delay': v is Map ? (v['delay'] ?? 0) : 0};
+  Future<Map<String, int>> _groupDelayRaw(String group) async {
+    try {
+      final v = await _ctl('GET', '/group/${Uri.encodeComponent(group)}/delay?url=${Uri.encodeQueryComponent(_probeUrl)}&timeout=$_probeTimeoutMs', timeout: const Duration(seconds: 20));
+      return {
+        if (v is Map)
+          for (final e in v.entries)
+            if (e.value is num) '${e.key}': (e.value as num).toInt(),
+      };
+    } on MihomoException catch (e) {
+      // 504 "all proxies timeout": every member timed out.
+      if (e.status == 503 || e.status == 504) return {};
+      rethrow;
+    }
   }
+
+  Future<Map<String, dynamic>> groupDelay(String group) async {
+    final m = await _groupDelayRaw(group);
+    return {'delays': m};
+  }
+
+  /// One node. 0 = timeout / unreachable.
+  Future<int> proxyDelay(String name) async {
+    final q = 'url=${Uri.encodeQueryComponent(_probeUrl)}&timeout=$_probeTimeoutMs';
+    final provider = _nodeProvider[name];
+    try {
+      if (provider != null) {
+        // Provider node: run its health check, then read the recorded delay.
+        await _ctl('GET', '/providers/proxies/${Uri.encodeComponent(provider)}/${Uri.encodeComponent(name)}/healthcheck?$q', timeout: const Duration(seconds: 10));
+        final v = await _ctl('GET', '/providers/proxies/${Uri.encodeComponent(provider)}/${Uri.encodeComponent(name)}');
+        final h = v is Map ? v['history'] as List? : null;
+        return h == null || h.isEmpty ? 0 : (((h.last as Map)['delay'] as num?)?.toInt() ?? 0);
+      }
+      final v = await _ctl('GET', '/proxies/${Uri.encodeComponent(name)}/delay?$q', timeout: const Duration(seconds: 10));
+      return v is Map ? ((v['delay'] as num?)?.toInt() ?? 0) : 0;
+    } on MihomoException catch (e) {
+      if (e.status == 503 || e.status == 504 || e.status == 408) return 0;
+      rethrow;
+    }
+  }
+
+  static const _builtin = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE', 'GLOBAL'};
+  static const _groupTypes = ['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay'];
 
   /// Proxy URL including credentials for clients that need it inline (mpv).
   String? get proxyUrl => httpPort == null ? null : 'http://$_proxyUser:$_proxyPass@127.0.0.1:$httpPort';

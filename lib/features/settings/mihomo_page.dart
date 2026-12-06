@@ -94,13 +94,16 @@ class _MihomoPageState extends State<MihomoPage> {
     return sel.where((g) => (g['all'] as List).any((n) => names.contains((n as Map)['name']))).firstOrNull ?? sel.firstOrNull;
   }
 
+  /// null = never tested; 0 = timed out.
+  static String? _delayLabel(int? d) => d == null ? null : (d > 0 ? '$d ms' : '超时');
+
   Future<void> _browseNodes() async {
     final name = await pickTv<String>(
       context,
       title: '节点（${_nodes.length}）',
       selected: _mainSelector?['now'] as String?,
       options: [
-        for (final node in _nodes) ('${node['name']}', '${node['name']}', [node['type'], if ((_delay[node['name']] ?? node['delay']) case final int d when d > 0) '$d ms'].join(' · ')),
+        for (final node in _nodes) ('${node['name']}', '${node['name']}', [node['type'], ?_delayLabel(_delay['${node['name']}'] ?? node['delay'] as int?)].join(' · ')),
       ],
     );
     if (!mounted || name == null) return;
@@ -126,7 +129,7 @@ class _MihomoPageState extends State<MihomoPage> {
       title: '${g['name']}',
       selected: g['now'] as String?,
       options: [
-        for (final n in all) ('${n['name']}', '${n['name']}', [n['type'], if ((_delay['${n['name']}'] ?? n['delay']) case final int d when d > 0) '$d ms'].join(' · ')),
+        for (final n in all) ('${n['name']}', '${n['name']}', [n['type'], ?_delayLabel(_delay['${n['name']}'] ?? n['delay'] as int?)].join(' · ')),
       ],
     );
     if (v == null) return;
@@ -154,12 +157,12 @@ class _MihomoPageState extends State<MihomoPage> {
             onPressed: _busy || _groups == null
                 ? null
                 : () => _run(() async {
-                    for (final g in _groups!) {
-                      final r = await m.groupDelay('${g['name']}');
-                      (r['delays'] as Map).forEach((k, v) => _delay['$k'] = (v as num).toInt());
-                    }
+                    final r = await m.testAll();
+                    _delay.addAll(r);
                     if (mounted) setState(() {});
-                  }, '测速完成'),
+                    final ok = r.values.where((v) => v > 0).length;
+                    widget.app.toast('测速完成：$ok/${r.length} 个节点可用');
+                  }),
           ),
           TvButton(
             label: '更新订阅',
@@ -281,7 +284,7 @@ class _MihomoPageState extends State<MihomoPage> {
                             style: context.type.body?.copyWith(color: g['empty'] == true ? Palette.warning : p.accent),
                           ),
                         ),
-                        if (_delay['${g['now']}'] case final int dl) Text('  $dl ms', style: context.type.caption),
+                        if (_delayLabel(_delay['${g['now']}']) case final String dl) Text('  $dl', style: context.type.caption),
                         const SizedBox(width: 8),
                         Icon(FluentIcons.chevron_right, size: 14, color: p.textSecondary),
                       ],

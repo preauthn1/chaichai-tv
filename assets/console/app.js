@@ -293,7 +293,8 @@ function NodesTab({ state, reload }) {
   // The subscription is fetched in the background after start; poll until nodes appear.
   useEffect(() => { if (!m.running || info.nodes.length) return; const id = setTimeout(load, 3000); return () => clearTimeout(id); }, [m.running, info, load]);
   const main = groups && (groups.find(g => g.selectable && g.all.some(n => info.nodes.some(x => x.name === n.name))) || groups.find(g => g.selectable));
-  const test = g => run('d' + g, async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(g)}/delay`); setDelays({ ...delays, ...(r.delays || {}) }); });
+  // Tests every node (subscription nodes included) concurrently on the TV; 0 = timeout.
+  const test = g => run('d' + g, async () => { const r = await api('/api/mihomo/delay', { method: 'POST' }); setDelays({ ...delays, ...(r.delays || {}) }); }, '测速完成');
   return html`<article><header class="row"><h3 class="grow">应用内代理</h3>${m.running ? html`<span class="chip ok">运行中</span>` : html`<span class="chip">未运行</span>`}</header>
     <p class="muted">节点只用于本应用自己的请求（媒体服务器、弹幕、字幕、Trakt 等）。不开启 VPN，不修改系统代理，不监听局域网。</p>
     ${m.error ? html`<p class="bad">${m.error}</p>` : null}
@@ -320,7 +321,7 @@ function NodesTab({ state, reload }) {
       ? html`<p class="warn" aria-busy="true">${info.hint || '正在加载节点…'}</p>`
       : html`<div class="nodes">${info.nodes.map(n => { const d = delays[n.name] ?? n.delay; return html`<button class="secondary node ${main && main.now === n.name ? 'now' : ''}" type="button" disabled=${!main || !main.all.some(x => x.name === n.name)}
           onClick=${() => main && run('s', async () => { const r = await api(`/api/mihomo/group/${encodeURIComponent(main.name)}`, { method: 'PUT', body: { name: n.name } }); setGroups(r.groups); }, '已切换到 ' + n.name)}>
-          ${n.name}${d ? html` <small class=${d < 300 ? 'ok' : 'warn'}>${d}ms</small>` : ''}</button>`; })}</div>`}
+          ${n.name}${d > 0 ? html` <small class=${d < 300 ? 'ok' : 'warn'}>${d}ms</small>` : d === 0 ? html` <small class="bad">超时</small>` : ''}</button>`; })}</div>`}
   </article>
   <article><header><h3>策略组</h3></header><div class="list">${groups.map(g => html`<div><div class="meta"><strong>${g.name}</strong>
       <span class="muted">${g.selectable ? '手动' : '自动'} · ${g.empty ? '暂无节点' : (g.now || '无')}</span></div>

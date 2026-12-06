@@ -690,7 +690,8 @@ class ConsoleServer {
       }),
     );
     r.get('/api/mihomo/group/<group>/delay', _api((req) => svc.mihomo.groupDelay(req.params['group']!)));
-    r.get('/api/mihomo/proxy/<name>/delay', _api((req) => svc.mihomo.proxyDelay(req.params['name']!)));
+    r.get('/api/mihomo/proxy/<name>/delay', _api((req) async => {'delay': await svc.mihomo.proxyDelay(req.params['name']!)}));
+    r.post('/api/mihomo/delay', _api((_) async => {'delays': await svc.mihomo.testAll()}));
 
     // ---- misc ----
     r.post(
