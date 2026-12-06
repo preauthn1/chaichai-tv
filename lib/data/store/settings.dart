@@ -233,7 +233,8 @@ final settingDefs = <SettingDef>[
     label: '视频解码',
     kind: SettingKind.choice,
     defaultValue: 'auto',
-    options: _opts([('auto', '自动'), ('hw', '硬解码'), ('hw_copy', '硬解（兼容）'), ('sw', '软解码')]),
+    options: _opts([('auto', '自动（硬解直连，失败退回兼容）'), ('hw', '硬解直连'), ('hw_copy', '硬解（兼容）'), ('sw', '软解码')]),
+    help: '4K / HEVC / HDR 需要硬解直连；画面异常或黑屏时改为「硬解（兼容）」',
   ),
   SettingDef(key: 'decoder.audioPassthrough', section: 'decoder', label: '音频直通', kind: SettingKind.toggle, defaultValue: false, help: 'AC3/EAC3/DTS 交给功放解码'),
   SettingDef(
@@ -245,8 +246,19 @@ final settingDefs = <SettingDef>[
     options: _opts([('off', '关闭'), ('start', '起播时切换'), ('always', '始终')]),
     help: '仅 Media3 内核生效',
   ),
-  SettingDef(key: 'decoder.bufferMb', section: 'decoder', label: '缓冲大小', kind: SettingKind.number, defaultValue: 64, min: 16, max: 512, step: 16, unit: 'MB'),
-  SettingDef(key: 'decoder.bufferSec', section: 'decoder', label: '缓冲时长', kind: SettingKind.number, defaultValue: 30, min: 5, max: 300, step: 5, unit: '秒'),
+  SettingDef(
+    key: 'decoder.bufferMb',
+    section: 'decoder',
+    label: '缓冲大小',
+    kind: SettingKind.number,
+    defaultValue: 128,
+    min: 32,
+    max: 512,
+    step: 16,
+    unit: 'MB',
+    help: '4K 原盘码率高，缓冲太小会频繁卡顿；内存 1 GB 的盒子建议不超过 128 MB',
+  ),
+  SettingDef(key: 'decoder.bufferSec', section: 'decoder', label: '缓冲时长', kind: SettingKind.number, defaultValue: 120, min: 10, max: 600, step: 10, unit: '秒', help: '先达到缓冲大小或时长中的任意一个就停止预读'),
 
   SettingDef(
     key: 'player.playMode',

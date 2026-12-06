@@ -5,7 +5,14 @@ import '../../data/store/settings.dart';
 
 /// Device profile sent with PlaybackInfo (same capability set as the reference app:
 /// mpv/ffmpeg direct-plays nearly everything; HLS/TS transcode fallback).
-Map<String, dynamic> deviceProfile({int maxBitrate = 200000000}) => {
+/// The bundled libmpv (media_kit Android build) has no TrueHD/MLP audio decoder and no PGS
+/// subtitle decoder. TrueHD only plays when passed through to an AV receiver.
+const unsupportedAudioCodecs = {'truehd', 'mlp'};
+const unsupportedSubtitleCodecs = {'pgssub', 'pgs', 'hdmv_pgs_subtitle'};
+
+bool audioPlayable(MediaStream a, {required bool passthrough}) => passthrough || !unsupportedAudioCodecs.contains((a.codec ?? '').toLowerCase());
+
+Map<String, dynamic> deviceProfile({int maxBitrate = 200000000, bool passthrough = false}) => {
   'MaxStaticBitrate': maxBitrate,
   'MaxStreamingBitrate': maxBitrate,
   'MusicStreamingTranscodingBitrate': 320000,
@@ -14,7 +21,7 @@ Map<String, dynamic> deviceProfile({int maxBitrate = 200000000}) => {
       'Type': 'Video',
       'Container': 'mov,mp4,mkv,webm,avi,flv,m4v,ts,m2ts,mpegts,wmv,asf,3gp,ogv,rmvb,iso,vob',
       'VideoCodec': 'h264,hevc,hev1,vp8,vp9,av1,mpeg4,mpeg2video,vc1,msmpeg4v3',
-      'AudioCodec': 'aac,mp3,ac3,eac3,flac,opus,vorbis,dts,dca,truehd,wav,pcm,alac,mp2',
+      'AudioCodec': 'aac,mp3,ac3,eac3,flac,opus,vorbis,dts,dca,wav,pcm,alac,mp2${passthrough ? ',truehd' : ''}',
     },
     {'Type': 'Audio'},
   ],
@@ -28,7 +35,7 @@ Map<String, dynamic> deviceProfile({int maxBitrate = 200000000}) => {
     {'Type': 'Video', 'Container': 'm4v', 'MimeType': 'video/mp4'},
   ],
   'SubtitleProfiles': [
-    for (final f in ['ass', 'ssa', 'subrip', 'srt', 'sub', 'pgssub', 'dvdsub', 'vtt', 'webvtt']) {'Format': f, 'Method': 'Embed'},
+    for (final f in ['ass', 'ssa', 'subrip', 'srt', 'sub', 'dvdsub', 'vtt', 'webvtt']) {'Format': f, 'Method': 'Embed'},
     for (final f in ['subrip', 'srt', 'sub', 'ass', 'ssa', 'vtt']) {'Format': f, 'Method': 'External'},
   ],
 };
@@ -134,8 +141,13 @@ MediaStream? pickAudio(MediaSource src, Settings s, MemoryStore mem, String serv
       if (hit != null) return hit;
     }
   }
-  var cand = a.where((x) => _langMatch(x.language, s.s('prio.audioLang'))).toList();
-  if (cand.isEmpty) cand = a;
+  // Skip tracks the player cannot decode when a playable one exists (TrueHD remuxes
+  // usually carry an AC3/EAC3 compatibility track).
+  final pass = s.b('decoder.audioPassthrough');
+  final playable = a.where((x) => audioPlayable(x, passthrough: pass)).toList();
+  final pool = playable.isEmpty ? a : playable;
+  var cand = pool.where((x) => _langMatch(x.language, s.s('prio.audioLang'))).toList();
+  if (cand.isEmpty) cand = pool;
   switch (s.s('prio.audioCodec')) {
     case 'lossless':
       final l = cand.where((x) => ['truehd', 'flac', 'dts', 'pcm', 'alac'].any((c) => (x.codec ?? '').contains(c))).firstOrNull;
@@ -173,7 +185,8 @@ MediaStream? pickSubtitle(MediaSource src, Settings s, MemoryStore mem, String s
   if (audio != null && _langMatch(audio.language, want) && want != 'none') {
     return subs.where((x) => x.isForced).firstOrNull;
   }
-  var cand = subs.where((x) => _langMatch(x.language, want) || (want == 'chi' && _chineseTitle(x))).toList();
+  bool renderable(MediaStream x) => !unsupportedSubtitleCodecs.contains((x.codec ?? '').toLowerCase());
+  var cand = subs.where((x) => renderable(x) && (_langMatch(x.language, want) || (want == 'chi' && _chineseTitle(x)))).toList();
   if (cand.isEmpty) return subs.where((x) => x.isDefault).firstOrNull;
   int fmt(MediaStream x) {
     final c = (x.codec ?? '').toLowerCase();
@@ -218,7 +231,7 @@ Future<PlaybackPlan> resolvePlayback(
   final br = bitrate ?? s.i('player.transcodeBitrate');
   final maxH = br <= 0 ? null : (br >= 10000000 ? 1080 : (br >= 4000000 ? 720 : 480));
   final info = await c.playbackInfo(item.id, {
-    'DeviceProfile': deviceProfile(maxBitrate: transcode && br > 0 ? br : 200000000),
+    'DeviceProfile': deviceProfile(maxBitrate: transcode && br > 0 ? br : 200000000, passthrough: s.b('decoder.audioPassthrough')),
     if (source.id.isNotEmpty) 'MediaSourceId': source.id,
     'StartTimeTicks': 0,
     'AudioStreamIndex': audio?.index,

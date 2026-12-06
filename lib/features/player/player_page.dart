@@ -58,7 +58,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
   PlaybackPlan? _plan;
   MediaStream? _audio, _subtitle;
   String? _error, _errorDetail;
-  MediaProxyRelay? _relay;
+  RelayHandle? _relay;
   final _mpvLog = <String>[];
   bool _loading = true, _buffering = true, _firstFrame = false;
   _Overlay _overlay = _Overlay.none;
@@ -129,7 +129,9 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           'hw' => 'mediacodec',
           'hw_copy' => 'mediacodec-copy',
           'sw' => 'no',
-          _ => 'auto-safe',
+          // Android's auto-safe list only allows mediacodec-copy, which copies every frame
+          // through the CPU and cannot keep up with 4K. Prefer zero-copy, fall back to copy.
+          _ => 'mediacodec,mediacodec-copy',
         },
         androidAttachSurfaceAfterVideoParameters: false,
       ),
@@ -333,7 +335,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       if (!mounted || _leaving) return;
       if (proxy != null) {
         if (proxy.port == 0) throw StateError('所选代理未就绪，请先启动代理再重试');
-        final relay = await MediaProxyRelay.start(proxy);
+        final relay = await MediaProxyRelay.spawn(proxy);
         if (!mounted || _leaving) {
           await relay.close();
           return;
@@ -544,9 +546,22 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
       return;
     }
     final via = _relay != null ? '经由代理（${app.settings.s('net.mode') == 'mihomo' ? 'mihomo 节点' : '自定义代理'}）' : '直连';
+    final codec = (_audio?.codec ?? '').toLowerCase();
+    final v = _plan?.source.video;
+    final hints = [
+      if (unsupportedAudioCodecs.contains(codec) && !app.settings.b('decoder.audioPassthrough')) '当前音轨是 ${codec.toUpperCase()}，播放器不能解码：请换一条 AC3/EAC3 音轨，或开启「音频直通」交给功放',
+      if ((v?.height ?? 0) >= 2000 && app.settings.s('decoder.mode') == 'sw') '4K 片源无法软解，请把「视频解码」改为自动或硬解直连',
+      if ((v?.height ?? 0) >= 2000 && _plan?.method != 'Transcode') '若电视不支持该编码（如 4K HEVC 10bit / AV1），可选「转码播放」',
+    ];
     _fail(
-      '播放失败：$e',
-      detail: [if (_plan != null) '方法: ${_plan!.method} · $via', if (_plan != null) '地址: ${redactCredentials(_plan!.url)}', if (_mpvLog.isNotEmpty) '播放器日志:\n${_mpvLog.join('\n')}'].join('\n'),
+      hints.isEmpty ? '播放失败：$e' : '播放失败：${hints.first}',
+      detail: [
+        ...hints.skip(1),
+        'mpv: $e',
+        if (_plan != null) '方法: ${_plan!.method} · $via',
+        if (_plan != null) '地址: ${redactCredentials(_plan!.url)}',
+        if (_mpvLog.isNotEmpty) '播放器日志:\n${_mpvLog.join('\n')}',
+      ].join('\n'),
     );
   }
 
