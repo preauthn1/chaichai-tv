@@ -33,7 +33,11 @@ class _HomePageState extends State<HomePage> {
   String? _error;
   bool _loading = true;
   int _generation = 0;
-  MediaItem? _focused;
+
+  /// Focused card for the backdrop. A notifier, not state: D-Pad moves must not rebuild the
+  /// rows. Debounced so holding a direction does not decode a backdrop per card.
+  final _focused = ValueNotifier<MediaItem?>(null);
+  Timer? _focusDebounce;
   final _scroll = ScrollController();
   final _tabNodes = {for (final t in HomeTab.values) t: FocusNode(debugLabel: 'tab-${t.name}')};
 
@@ -54,6 +58,8 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     app.servers.removeListener(_onServer);
     app.settings.removeListener(_settingsChanged);
+    _focusDebounce?.cancel();
+    _focused.dispose();
     _scroll.dispose();
     for (final n in _tabNodes.values) {
       n.dispose();
@@ -68,7 +74,7 @@ class _HomePageState extends State<HomePage> {
     _account = next;
     setState(() {
       _data = null;
-      _focused = null;
+      _focused.value = null;
       _error = null;
       _loading = true;
     });
@@ -299,6 +305,13 @@ class _HomePageState extends State<HomePage> {
   Set<String> get _hidden => {...?(app.settings.blob<List>('home.hidden.${client?.server.id}'))?.map((e) => '$e')};
   List<MediaItem> get _allViews => _data?.views ?? const [];
 
+  void _onFocusItem(MediaItem i) {
+    _focusDebounce?.cancel();
+    _focusDebounce = Timer(const Duration(milliseconds: 280), () {
+      if (mounted) _focused.value = i;
+    });
+  }
+
   void _selectTab(HomeTab t) {
     if (_tab == t) return;
     setState(() => _tab = t);
@@ -309,7 +322,7 @@ class _HomePageState extends State<HomePage> {
     final c = client;
     if (c == null) return const SizedBox.shrink();
     final p = context.pal;
-    final bd = app.settings.b('home.backdrop') && _tab == HomeTab.media ? c.backdrop(_focused ?? _data?.hero ?? MediaItem(const {}), width: 1280) : null;
+    final showBackdrop = app.settings.b('home.backdrop') && _tab == HomeTab.media;
     return BackButtonListener(
       onBackButtonPressed: () async => _onBack() == KeyEventResult.handled,
       child: Focus(
@@ -324,31 +337,40 @@ class _HomePageState extends State<HomePage> {
         },
         child: Stack(
           children: [
-            if (bd != null)
+            if (showBackdrop)
               Positioned.fill(
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 400),
-                  child: Stack(
-                    key: ValueKey(bd),
-                    fit: StackFit.expand,
-                    children: [
-                      NetImage(bd, headers: c.mediaHeaders, alignment: Alignment.topRight),
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.centerLeft,
-                            end: Alignment.centerRight,
-                            colors: [p.bg, p.bg.withValues(alpha: .82), p.bg.withValues(alpha: .35)],
-                            stops: const [0, .45, 1],
-                          ),
+                child: RepaintBoundary(
+                  child: ValueListenableBuilder<MediaItem?>(
+                    valueListenable: _focused,
+                    builder: (context, focused, _) {
+                      final bd = c.backdrop(focused ?? _data?.hero ?? MediaItem(const {}), width: 1280);
+                      if (bd == null) return const SizedBox.shrink();
+                      return AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 400),
+                        child: Stack(
+                          key: ValueKey(bd),
+                          fit: StackFit.expand,
+                          children: [
+                            NetImage(bd, headers: c.mediaHeaders, alignment: Alignment.topRight),
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.centerLeft,
+                                  end: Alignment.centerRight,
+                                  colors: [p.bg, p.bg.withValues(alpha: .82), p.bg.withValues(alpha: .35)],
+                                  stops: const [0, .45, 1],
+                                ),
+                              ),
+                            ),
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(begin: Alignment.bottomCenter, end: Alignment.topCenter, colors: [p.bg, p.bg.withValues(alpha: 0)], stops: const [0, .6]),
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(begin: Alignment.bottomCenter, end: Alignment.topCenter, colors: [p.bg, p.bg.withValues(alpha: 0)], stops: const [0, .6]),
-                        ),
-                      ),
-                    ],
+                      );
+                    },
                   ),
                 ),
               ),
@@ -381,7 +403,7 @@ class _HomePageState extends State<HomePage> {
         if (_error != null && _data == null) return StateView(error: _error, onRetry: () => _load(force: true));
         final d = _data!;
         if (d.isEmpty) return const StateView(empty: '这个服务器暂无可显示的媒体库。');
-        return _MediaRows(data: d.withoutViews(_hidden), client: c, app: app, scroll: _scroll, onOpen: _openItem, onPlay: _play, onMenu: _itemMenu, onFocusItem: (i) => setState(() => _focused = i));
+        return _MediaRows(data: d.withoutViews(_hidden), client: c, app: app, scroll: _scroll, onOpen: _openItem, onPlay: _play, onMenu: _itemMenu, onFocusItem: _onFocusItem);
       case HomeTab.favorites:
         return _GridTab(key: const ValueKey('fav'), client: c, load: () => c.favorites(limit: 200), empty: '这个服务器暂无剧集或电影收藏。', onOpen: _openItem, onMenu: _itemMenu);
       case HomeTab.history:

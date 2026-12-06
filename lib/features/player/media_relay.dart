@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -27,6 +28,7 @@ class MediaProxyRelay {
   bool _closed = false;
   final _open = <Socket>{};
 
+  /// Runs the relay in the current isolate. Use [spawn] from UI code.
   static Future<MediaProxyRelay> start(OutboundProxy upstream) async {
     final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final rnd = Random.secure();
@@ -34,6 +36,24 @@ class MediaProxyRelay {
     final r = MediaProxyRelay._(s, upstream, 'mpv${token().substring(0, 6)}', token());
     s.listen(r._serve, onError: (_) {});
     return r;
+  }
+
+  /// Runs the relay in its own isolate: every video byte passes through it, and on the UI
+  /// isolate that copying competes with frame building (stutter on TV CPUs).
+  static Future<RelayHandle> spawn(OutboundProxy upstream) async {
+    final ready = ReceivePort();
+    final iso = await Isolate.spawn(_isolateMain, (ready.sendPort, upstream.host, upstream.port, upstream.username, upstream.password), debugName: 'media-relay');
+    final msg = await ready.first.timeout(const Duration(seconds: 10)) as (String, SendPort);
+    return RelayHandle._(iso, msg.$1, msg.$2);
+  }
+
+  static Future<void> _isolateMain((SendPort, String, int, String?, String?) a) async {
+    final relay = await start(OutboundProxy(scheme: 'http', host: a.$2, port: a.$3, username: a.$4, password: a.$5));
+    final control = ReceivePort();
+    a.$1.send((relay.url, control.sendPort));
+    await control.first;
+    await relay.close();
+    control.close();
   }
 
   /// Proxy URL for mpv, credentials inline.
@@ -116,11 +136,19 @@ class MediaProxyRelay {
   }
 
   /// Copies until one side ends; then closes the writer so the other copy ends too.
+  /// Flushes only every ~1 MiB: awaiting a flush per chunk made each 64 KiB read a round
+  /// trip through the event loop and capped throughput on TV CPUs.
   Future<void> _copy(StreamIterator<Uint8List> from, Socket to) async {
     try {
+      var pending = 0;
       while (await from.moveNext()) {
-        to.add(from.current);
-        await to.flush();
+        final chunk = from.current;
+        to.add(chunk);
+        pending += chunk.length;
+        if (pending >= 1 << 20) {
+          pending = 0;
+          await to.flush();
+        }
       }
     } catch (_) {}
     try {
@@ -162,5 +190,23 @@ class MediaProxyRelay {
     c.add(latin1.encode('HTTP/1.1 $code $text\r\n${challenge}Content-Length: 0\r\nConnection: close\r\n\r\n'));
     await c.flush();
     _drop(c);
+  }
+}
+
+/// Handle to a relay running in a background isolate.
+class RelayHandle {
+  RelayHandle._(this._isolate, this.url, this._control);
+  final Isolate _isolate;
+  final SendPort _control;
+  final String url;
+  bool _closed = false;
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _control.send(null);
+    // Give it a moment to close sockets, then make sure it is gone.
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    _isolate.kill(priority: Isolate.immediate);
   }
 }
