@@ -136,7 +136,8 @@ class _ServerIconPageState extends State<ServerIconPage> {
     final icons = _lib?.filter(_q) ?? const <IconEntry>[];
     final native = app.settings.s('input.mode') == 'native';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(Tv.safeH, Tv.safeV, Tv.safeH, 0),
+      // Bottom safe margin: overscanning TVs crop the last ~5 % of the picture.
+      padding: const EdgeInsets.fromLTRB(Tv.safeH, Tv.safeV, Tv.safeH, Tv.safeV),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -171,7 +172,8 @@ class _ServerIconPageState extends State<ServerIconPage> {
                   width: 210,
                   child: FocusTraversalGroup(
                     child: ListView.builder(
-                      padding: const EdgeInsets.only(bottom: Tv.safeV),
+                      clipBehavior: Clip.hardEdge,
+                      padding: const EdgeInsets.fromLTRB(6, 6, 6, 6),
                       itemCount: _sources.length,
                       itemBuilder: (c, i) {
                         final s = _sources[i];
@@ -244,8 +246,10 @@ class _ServerIconPageState extends State<ServerIconPage> {
                               ? const StateView(empty: '没有匹配的图标')
                               : GridView.builder(
                                   controller: _gridScroll,
-                                  clipBehavior: Clip.none,
-                                  padding: const EdgeInsets.fromLTRB(6, 6, 6, 60),
+                                  // Clip to the panel; the padding leaves room for the focused
+                                  // tile's scale and glow so it is never cut off.
+                                  clipBehavior: Clip.hardEdge,
+                                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
                                   gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 116, mainAxisExtent: 128, crossAxisSpacing: 14, mainAxisSpacing: 14),
                                   itemCount: icons.length,
                                   itemBuilder: (c, i) => _IconTile(entry: icons[i], current: icons[i].url == server.iconUrl, onPressed: () => _apply(icons[i])),
@@ -274,9 +278,10 @@ class _IconTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = context.pal;
     return TvFocusable(
-      scale: 1.08,
+      scale: 1.05,
       onPressed: onPressed,
       semanticLabel: entry.name,
+      visibleAlignment: 0.3,
       builder: (c, f) => Container(
         padding: const EdgeInsets.all(8),
         decoration: BoxDecoration(
