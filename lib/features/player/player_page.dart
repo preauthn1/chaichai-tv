@@ -537,6 +537,24 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     }
   }
 
+  // The controls clock rebuilds this State every second; reuse the identical video subtree so
+  // the texture widget is not reconciled and repaints stay inside their own layer.
+  Widget? _videoCache;
+  Object? _videoCacheKey;
+  Widget _videoLayer(double screenAspect) {
+    final key = (_aspect ?? screenAspect, _aspect != null ? BoxFit.fill : _fit);
+    if (_videoCache != null && _videoCacheKey == key) return _videoCache!;
+    _videoCacheKey = key;
+    return _videoCache = RepaintBoundary(
+      child: Center(
+        child: AspectRatio(
+          aspectRatio: key.$1,
+          child: mkv.Video(wakelock: false, controller: _video, controls: mkv.NoVideoControls, fit: key.$2, fill: const Color(0xFF000000)),
+        ),
+      ),
+    );
+  }
+
   void _onError(String e) {
     if (!mounted || _leaving || _error != null) return;
     if (!_isDlna && _firstFrame && _attempt == 0) {
@@ -1235,12 +1253,7 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              Center(
-                child: AspectRatio(
-                  aspectRatio: _aspect ?? (MediaQuery.of(context).size.aspectRatio),
-                  child: mkv.Video(wakelock: false, controller: _video, controls: mkv.NoVideoControls, fit: _aspect != null ? BoxFit.fill : _fit, fill: const Color(0xFF000000)),
-                ),
-              ),
+              _videoLayer(MediaQuery.sizeOf(context).aspectRatio),
               if (_dmOn)
                 Positioned.fill(
                   child: DanmakuLayer(

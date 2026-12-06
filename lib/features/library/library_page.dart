@@ -25,6 +25,7 @@ class _LibraryPageState extends State<LibraryPage> {
   final _items = <MediaItem>[];
   int _total = -1;
   bool _loading = false;
+  bool _prefetchQueued = false;
   String? _error;
   late LibrarySort _sort;
   String? _filter; // IsUnplayed / IsPlayed / IsFavorite
@@ -183,9 +184,11 @@ class _LibraryPageState extends State<LibraryPage> {
                       gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: size.width + 16, mainAxisExtent: size.height + 64, crossAxisSpacing: 16, mainAxisSpacing: 16),
                       itemCount: _items.length,
                       itemBuilder: (ctx, i) {
-                        if (i == _items.length - 1) {
+                        // Short first page that does not scroll: prefetch once, not every rebuild.
+                        if (i == _items.length - 1 && !_prefetchQueued) {
+                          _prefetchQueued = true;
                           WidgetsBinding.instance.addPostFrameCallback((_) {
-                            if (mounted && _error == null) unawaited(_more());
+                            if (mounted && _error == null) unawaited(_more().whenComplete(() => _prefetchQueued = false));
                           });
                         }
                         return MediaCard(item: _items[i], client: c, shape: shape, onPressed: () => _open(_items[i]));

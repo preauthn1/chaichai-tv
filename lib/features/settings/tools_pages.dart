@@ -45,17 +45,26 @@ class FontsPage extends StatefulWidget {
 }
 
 class _FontsPageState extends State<FontsPage> {
+  late String _font = widget.app.settings.s('sub.font');
+
   @override
   void initState() {
     super.initState();
-    widget.app.settings.addListener(_r);
+    widget.app.settings.addListener(_onSettings);
     unawaited(widget.svc.fonts.load().then((_) => _r()));
   }
 
   @override
   void dispose() {
-    widget.app.settings.removeListener(_r);
+    widget.app.settings.removeListener(_onSettings);
     super.dispose();
+  }
+
+  void _onSettings() {
+    final next = widget.app.settings.s('sub.font');
+    if (next == _font) return;
+    _font = next;
+    _r();
   }
 
   void _r() {

@@ -211,9 +211,13 @@ class NetImage extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, box) {
         final dpr = MediaQuery.devicePixelRatioOf(context);
+        // Decode to the immutable layout size, never the CDN original. Animated focus scale is
+        // applied after layout, so these keys remain stable while navigating.
         final width = ((box.hasBoundedWidth ? box.maxWidth : 320) * dpr).ceil().clamp(1, 1600);
+        final height = ((box.hasBoundedHeight ? box.maxHeight : (box.hasBoundedWidth ? box.maxWidth : 320)) * dpr).ceil().clamp(1, 1600);
         return CachedNetworkImage(
           memCacheWidth: width,
+          memCacheHeight: height,
           imageUrl: url!,
           cacheKey: headers == null || headers!.isEmpty ? null : sha256.convert(utf8.encode('${headers!}|$url')).toString(),
           httpHeaders: headers,

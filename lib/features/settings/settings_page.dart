@@ -179,6 +179,7 @@ class _SettingsSectionPageState extends State<SettingsSectionPage> {
   @override
   void initState() {
     super.initState();
+    _sig = _signature();
     s.addListener(_r);
   }
 
@@ -188,8 +189,29 @@ class _SettingsSectionPageState extends State<SettingsSectionPage> {
     super.dispose();
   }
 
+  String? _sig;
+
+  /// Only values shown in this section (plus visibility dependencies) matter. Playback memory
+  /// and phone writes to other sections must not rebuild the whole settings list.
+  String _signature() {
+    final keys = <String>{};
+    for (final d in settingDefs) {
+      if (d.section != widget.section) continue;
+      keys.add(d.key);
+      final v = d.visibleIf;
+      if (v != null) keys.add(v.substring(0, v.indexOf('=')));
+    }
+    return [
+      for (final k in keys)
+        if (settingIndex.containsKey(k)) '$k=${s.get<Object>(k)}',
+    ].join('\u0001');
+  }
+
   void _r() {
-    if (mounted) setState(() {});
+    final next = _signature();
+    if (next == _sig || !mounted) return;
+    _sig = next;
+    setState(() {});
   }
 
   bool _visible(SettingDef d) {

@@ -88,8 +88,6 @@ class _HomePageState extends State<HomePage> {
     if (_dataSettings != _homeSettings) {
       _homeSettings = _dataSettings;
       unawaited(_load(force: true));
-    } else if (mounted) {
-      setState(() {});
     }
   }
 

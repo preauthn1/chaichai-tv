@@ -173,10 +173,12 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   final _scope = FocusScopeNode(debugLabel: '浏览页面');
   bool _focusCheckPending = false;
+  late String _overlayKey;
 
   @override
   void initState() {
     super.initState();
+    _overlayKey = _currentOverlayKey;
     widget.app.settings.addListener(_onSettings);
     widget.app.toasts.addListener(_onToast);
     FocusManager.instance.addListener(_checkFocus);
@@ -204,7 +206,19 @@ class _AppShellState extends State<AppShell> {
     super.dispose();
   }
 
-  void _onSettings() => setState(() {});
+  String get _currentOverlayKey {
+    final s = widget.app.settings;
+    return '${s.s('ui.clock')}|${s.s('ui.netSpeed')}|${s.s('ui.netSpeedPos')}';
+  }
+
+  /// Settings writes are frequent (phone sliders, playback memory). The shell only owns
+  /// clock/net-speed overlays, so rebuilding its full routed child for every write janks TV UI.
+  void _onSettings() {
+    final next = _currentOverlayKey;
+    if (next == _overlayKey || !mounted) return;
+    _overlayKey = next;
+    setState(() {});
+  }
 
   void _onToast() {
     final t = widget.app.toasts.value;
@@ -372,13 +386,15 @@ class ChaiChaiApp extends StatefulWidget {
 class _ChaiChaiAppState extends State<ChaiChaiApp> {
   late final Services _services = widget.svc ?? Services(widget.app);
   late final GoRouter _router = buildRouter(widget.app, _services);
+  late String _appearanceKey;
 
   @override
   void initState() {
     super.initState();
     // Android starts in touch highlight mode, hiding focus rings until the first key.
     FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
-    widget.app.addListener(_rebuild);
+    _appearanceKey = _currentAppearanceKey;
+    widget.app.settings.addListener(_onAppearanceSettings);
     if (widget.svc == null) unawaited(_services.start());
     _services.navigate = (loc) {
       if (loc.startsWith('/home')) {
@@ -391,13 +407,32 @@ class _ChaiChaiAppState extends State<ChaiChaiApp> {
     };
   }
 
-  void _rebuild() {
-    if (mounted) setState(() {});
+  String get _currentAppearanceKey {
+    final s = widget.app.settings;
+    return [
+      s.s('theme.preset'),
+      s.s('theme.dark'),
+      s.s('theme.light'),
+      s.s('theme.glow'),
+      s.b('theme.accentFollows'),
+      s.i('theme.cardSize'),
+      s.b('theme.focusBorder'),
+      s.s('ui.resolutionLabel'),
+    ].join('|');
+  }
+
+  /// Rebuilding FluentApp invalidates every routed page. Restrict it to changes that actually
+  /// alter inherited theme/card/display values; server, player and phone updates own their pages.
+  void _onAppearanceSettings() {
+    final next = _currentAppearanceKey;
+    if (next == _appearanceKey || !mounted) return;
+    _appearanceKey = next;
+    setState(() {});
   }
 
   @override
   void dispose() {
-    widget.app.removeListener(_rebuild);
+    widget.app.settings.removeListener(_onAppearanceSettings);
     _services.navigate = null;
     if (widget.svc == null) unawaited(_services.shutdown().whenComplete(widget.app.dispose));
     _router.dispose();

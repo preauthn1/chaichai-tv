@@ -13,7 +13,11 @@ Future<void> main() async {
   MediaKit.ensureInitialized();
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
   final app = await AppState.create();
-  CachedNetworkImageProvider.defaultCacheManager = CacheManager(Config('tv-artwork', fileService: TvImageFiles(app), maxNrOfCacheObjects: 300));
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 48 << 20;
+  CachedNetworkImageProvider.defaultCacheManager = CacheManager(Config('tv-artwork', fileService: TvImageFiles(app), maxNrOfCacheObjects: 220));
+  // TV grids need covers warm, but 1–2 GB boxes suffer GC storms from Flutter's default 1000
+  // image entries. Limit both decoded bytes and entry bookkeeping.
+  PaintingBinding.instance.imageCache
+    ..maximumSize = 160
+    ..maximumSizeBytes = 64 << 20;
   runApp(ChaiChaiApp(app: app));
 }

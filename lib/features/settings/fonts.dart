@@ -13,6 +13,7 @@ class FontService {
   final AppState app;
   String dir = '';
   List<File> fonts = [];
+  final _available = <String>{};
 
   static const maxBytes = 40 * 1024 * 1024;
   static final _ok = RegExp(r'\.(ttf|otf|ttc)$', caseSensitive: false);
@@ -21,7 +22,15 @@ class FontService {
     final d = Directory('${(await getApplicationSupportDirectory()).path}/fonts');
     await d.create(recursive: true);
     dir = d.path;
-    fonts = d.listSync().whereType<File>().where((f) => _ok.hasMatch(f.path)).toList()..sort((a, b) => a.path.compareTo(b.path));
+    final found = <File>[];
+    await for (final entity in d.list(followLinks: false)) {
+      if (entity is File && _ok.hasMatch(entity.path)) found.add(entity);
+    }
+    found.sort((a, b) => a.path.compareTo(b.path));
+    fonts = found;
+    _available
+      ..clear()
+      ..addAll(found.map((f) => f.path.split('/').last));
   }
 
   String _safe(String name) {
@@ -75,7 +84,7 @@ class FontService {
     if (n.isEmpty) return null;
     if (dir.isEmpty || !_ok.hasMatch(n) || _safe(n) != n) return null;
     final f = File('$dir/$n');
-    return f.existsSync() ? f.path : null;
+    return _available.contains(n) ? f.path : null;
   }
 
   List<String> get names => [for (final f in fonts) f.path.split('/').last];
