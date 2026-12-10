@@ -42,12 +42,16 @@ class MediaProxyRelay {
   /// isolate that copying competes with frame building (stutter on TV CPUs).
   static Future<RelayHandle> spawn(OutboundProxy upstream) async {
     final ready = ReceivePort();
-    final iso = await Isolate.spawn(_isolateMain, (ready.sendPort, upstream.host, upstream.port, upstream.username, upstream.password), debugName: 'media-relay');
+    // errorsAreFatal: false — a socket error that escapes (e.g. a write failing after the
+    // upstream reset) must never kill the relay; a dead relay refuses every later connection.
+    final iso = await Isolate.spawn(_isolateMain, (ready.sendPort, upstream.host, upstream.port, upstream.username, upstream.password), debugName: 'media-relay', errorsAreFatal: false);
     final msg = await ready.first.timeout(const Duration(seconds: 10)) as (String, SendPort);
     return RelayHandle._(iso, msg.$1, msg.$2);
   }
 
-  static Future<void> _isolateMain((SendPort, String, int, String?, String?) a) async {
+  static Future<void> _isolateMain((SendPort, String, int, String?, String?) a) => runZonedGuarded(() => _isolateBody(a), (_, _) {}) ?? Future.value();
+
+  static Future<void> _isolateBody((SendPort, String, int, String?, String?) a) async {
     final relay = await start(OutboundProxy(scheme: 'http', host: a.$2, port: a.$3, username: a.$4, password: a.$5));
     final control = ReceivePort();
     a.$1.send((relay.url, control.sendPort));
@@ -84,6 +88,8 @@ class MediaProxyRelay {
 
   Future<void> _serve(Socket client) async {
     if (_closed) return client.destroy();
+    // Write errors (peer reset/broken pipe) surface on `done`; unobserved they are unhandled.
+    client.done.catchError((_) {});
     _open.add(client);
     final cin = StreamIterator<Uint8List>(client);
     Socket? up;
@@ -103,6 +109,7 @@ class MediaProxyRelay {
       if (!_authorized(lines)) return await _reply(client, 407);
 
       up = await Socket.connect(_upstream.host, _upstream.port, timeout: const Duration(seconds: 10));
+      up.done.catchError((_) {});
       if (_closed) return _drop(client, up);
       _open.add(up);
       uin = StreamIterator<Uint8List>(up);

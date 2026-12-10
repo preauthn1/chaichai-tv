@@ -555,8 +555,17 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     );
   }
 
+  bool _relayRebuilt = false;
+
   void _onError(String e) {
     if (!mounted || _leaving || _error != null) return;
+    // The local relay itself refused (it died): rebuild it once and resume transparently.
+    final relayPort = _relay == null ? null : Uri.parse(_relay!.url).port;
+    if (relayPort != null && !_relayRebuilt && e.contains('127.0.0.1:$relayPort') && e.contains('refused')) {
+      _relayRebuilt = true;
+      unawaited(_retry());
+      return;
+    }
     if (!_isDlna && _firstFrame && _attempt == 0) {
       // Transient mid-playback error: one silent retry from the current position.
       _attempt++;
