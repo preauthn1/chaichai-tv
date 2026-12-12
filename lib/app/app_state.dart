@@ -43,6 +43,9 @@ class AppState extends ChangeNotifier {
   MihomoHook? mihomo;
 
   String appVersion = '0.0.0';
+
+  /// Android versionCode (CI run number); in-app updates compare this.
+  int appBuild = 0;
   final toasts = ValueNotifier<Toast?>(null);
   EmbyClient? _client;
   String? _clientKey;
@@ -56,7 +59,9 @@ class AppState extends ChangeNotifier {
     await store.load();
     final s = AppState(settings: settings, servers: store, memory: MemoryStore(settings), secrets: box);
     try {
-      s.appVersion = (await PackageInfo.fromPlatform()).version;
+      final info = await PackageInfo.fromPlatform();
+      s.appVersion = info.version;
+      s.appBuild = int.tryParse(info.buildNumber) ?? 0;
     } catch (_) {}
     settings.addListener(s._onSettings);
     store.addListener(s._onServers);

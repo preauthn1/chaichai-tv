@@ -2,7 +2,9 @@ package io.chaichai.tv
 
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Uri
 import android.net.wifi.WifiManager
+import android.provider.Settings
 import android.net.TrafficStats
 import android.os.Build
 import android.os.Handler
@@ -90,8 +92,7 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "installApk" -> try {
-                    installApk(call.argument<String>("path") ?: error("path required"))
-                    result.success(true)
+                    result.success(installApk(call.argument<String>("path") ?: error("path required")))
                 } catch (e: Exception) {
                     result.error("install", e.message, null)
                 }
@@ -118,15 +119,43 @@ class MainActivity : FlutterActivity() {
         emptyList()
     }
 
-    private fun installApk(path: String) {
+    /** Set while the user is on the "install unknown apps" screen; resumed in onResume. */
+    private var pendingInstall: File? = null
+
+    /** Returns "installer" when the system installer was opened, "permission" when the user
+     *  must first allow this app to install packages (Android 8+). */
+    private fun installApk(path: String): String {
         val f = File(path)
         require(f.isFile && f.canonicalFile == File(cacheDir, "updates/update.apk").canonicalFile) { "安装包不存在" }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingInstall = f
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            } catch (_: Exception) {
+                // Some TV ROMs lack the per-app screen; fall back to the global security page.
+                startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+            }
+            return "permission"
+        }
+        openInstaller(f)
+        return "installer"
+    }
+
+    private fun openInstaller(f: File) {
         val uri = FileProvider.getUriForFile(this, "$packageName.update", f)
         val i = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(i)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val f = pendingInstall ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) return
+        pendingInstall = null
+        if (f.isFile) try { openInstaller(f) } catch (_: Exception) {}
     }
 
     private fun respond(result: MethodChannel.Result, block: () -> Map<String, Any?>) {

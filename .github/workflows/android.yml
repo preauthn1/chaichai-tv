@@ -67,7 +67,7 @@ jobs:
         run: |
           VERSION_NAME=$(grep '^version:' pubspec.yaml | sed -E 's/version: *([^+]+).*/\1/')
           flutter build apk --release --split-per-abi --target-platform android-arm64,android-arm \
-            --build-name="$VERSION_NAME" --build-number="${GITHUB_RUN_NUMBER}"
+            --build-name="$VERSION_NAME" --build-number="$((GITHUB_RUN_NUMBER + 100))"
       - name: Verify signature, bundled core, manifest; write provenance
         env:
           EXPECTED_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
@@ -96,6 +96,21 @@ jobs:
           done
           printf 'commit=%s\nrun=%s\nref=%s\ncert_sha256=%s\nmihomo=v1.19.34\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_REF" "$EXPECTED_CERT_SHA256" > build/provenance/BUILD_INFO.txt
           (cd build/delivery && sha256sum *.apk) > build/provenance/SHA256SUMS
+          # In-app update manifest: the app compares versionCode and verifies the APK hash.
+          VERSION_NAME=$(grep '^version:' pubspec.yaml | sed -E 's/version: *([^+]+).*/\1/')
+          NOTES=$(git log -1 --format=%B "$GITHUB_SHA" | head -c 1500)
+          VERSION_NAME="$VERSION_NAME" VERSION_CODE=$((GITHUB_RUN_NUMBER + 100)) NOTES="$NOTES" python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          d = pathlib.Path('build/delivery')
+          apks = {}
+          for f in sorted(d.glob('*.apk')):
+              abi = 'arm64-v8a' if 'arm64-v8a' in f.name else 'armeabi-v7a'
+              apks[abi] = {'name': f.name, 'sha256': hashlib.sha256(f.read_bytes()).hexdigest(), 'size': f.stat().st_size}
+          m = {'versionCode': int(os.environ['VERSION_CODE']), 'versionName': os.environ['VERSION_NAME'],
+               'commit': os.environ['GITHUB_SHA'], 'notes': os.environ['NOTES'].strip(), 'apks': apks}
+          (d / 'version.json').write_text(json.dumps(m, ensure_ascii=False, indent=1))
+          print(json.dumps({k: v for k, v in m.items() if k != 'notes'}))
+          PY
           ls -l build/delivery
       - uses: actions/upload-artifact@v7
         with:
@@ -104,8 +119,30 @@ jobs:
           retention-days: 30
           path: |
             build/delivery/*.apk
+            build/delivery/version.json
             build/provenance/BUILD_INFO.txt
             build/provenance/SHA256SUMS
+      - name: Publish rolling build (in-app update channel)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # One pre-release "rolling" always holds the newest main build under fixed asset
+          # names, so the app can fetch releases/download/rolling/version.json.
+          git tag -f rolling "$GITHUB_SHA"
+          git push -f origin refs/tags/rolling
+          gh release view rolling >/dev/null 2>&1 || gh release create rolling --prerelease --title "滚动构建（每次提交）" --notes "main 分支的最新构建，应用内「每次构建」更新通道使用。"
+          gh release edit rolling --prerelease --title "滚动构建 $(git rev-parse --short HEAD)" --target "$GITHUB_SHA"
+          # Order matters for clients checking mid-publish: new APKs first, then the manifest
+          # that points at them, and only then remove the previous build's APKs.
+          OLD=$(gh release view rolling --json assets --jq '.assets[].name')
+          gh release upload rolling build/delivery/*.apk build/provenance/SHA256SUMS --clobber
+          gh release upload rolling build/delivery/version.json --clobber
+          for a in $OLD; do
+            case "$a" in version.json|SHA256SUMS) continue ;; esac
+            test -e "build/delivery/$a" || gh release delete-asset rolling "$a" -y
+          done
       - name: Publish release for tags
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
@@ -113,4 +150,5 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             build/delivery/*.apk
+            build/delivery/version.json
             build/provenance/SHA256SUMS

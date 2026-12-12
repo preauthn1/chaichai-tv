@@ -384,7 +384,7 @@ function SyncTab({ state, reload }) {
     ${state.trakt.authorized ? html`<button class="secondary outline" onClick=${() => run('tl', async () => { await api('/api/trakt/logout', { method: 'POST' }); await reload(); }, '已退出授权')}>退出授权</button>` : null}
   </article>
   <article><header><h3>其他</h3></header>
-    <div class="row"><button class="secondary" aria-busy=${busy === 'u'} onClick=${() => run('u', async () => { const r = await api('/api/update/check', { method: 'POST' }); pushToast(r.version ? `发现新版本 ${r.version}，请在电视「设置 > 关于」安装` : `已是最新版本 ${r.current}`); })}>检查更新</button>
+    <div class="row"><button class="secondary" aria-busy=${busy === 'u'} onClick=${() => run('u', async () => { const r = await api('/api/update/check', { method: 'POST' }); if (!r.version) { pushToast(`已是最新版本 ${r.current}`); return; } if (confirm(`发现新版本 ${r.version}\n${r.notes || ''}\n\n让电视立即下载并安装？`)) { const x = await api('/api/update/install', { method: 'POST' }); pushToast(x.message); } })}>检查更新</button>
       <button class="secondary outline" onClick=${() => confirm('清除所有音轨、字幕、版本、弹幕和片头片尾记忆？') && run('m', async () => { const r = await api('/api/memory/clear', { method: 'POST' }); pushToast(`已清除 ${r.cleared} 条记忆`); })}>清除播放记忆</button></div>
   </article>`;
 }

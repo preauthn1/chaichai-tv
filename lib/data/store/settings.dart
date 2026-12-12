@@ -469,7 +469,15 @@ final settingDefs = <SettingDef>[
 
   // ---------------- 关于 ----------------
   SettingDef(key: 'update.auto', section: 'about', label: '启动时检查更新', kind: SettingKind.toggle, defaultValue: true),
-  SettingDef(key: 'update.channel', section: 'about', label: '更新通道', kind: SettingKind.choice, defaultValue: 'stable', options: _opts([('stable', '正式版'), ('pre', '包含预发布')])),
+  SettingDef(
+    key: 'update.channel',
+    section: 'about',
+    label: '更新通道',
+    kind: SettingKind.choice,
+    defaultValue: 'rolling',
+    help: '每次构建：每次修复都能立即更新；正式版：只在发布版本时更新',
+    options: _opts([('rolling', '每次构建（推荐）'), ('stable', '正式版')]),
+  ),
   SettingDef(key: 'update.repo', section: 'about', label: '更新源仓库', kind: SettingKind.text, defaultValue: 'preauthn1/chaichai-tv'),
 ];
 

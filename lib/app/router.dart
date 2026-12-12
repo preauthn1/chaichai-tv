@@ -24,6 +24,7 @@ import '../features/settings/tools_pages.dart';
 import 'app_state.dart';
 import 'services.dart';
 import 'theme.dart';
+import 'ui/tv_widgets.dart' show confirmTv;
 
 final rootNavigatorKey = GlobalKey<NavigatorState>();
 
@@ -395,6 +396,7 @@ class _ChaiChaiAppState extends State<ChaiChaiApp> {
     FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
     _appearanceKey = _currentAppearanceKey;
     widget.app.settings.addListener(_onAppearanceSettings);
+    _services.update.available.addListener(_onUpdateFound);
     if (widget.svc == null) unawaited(_services.start());
     _services.navigate = (loc) {
       if (loc.startsWith('/home')) {
@@ -430,8 +432,31 @@ class _ChaiChaiAppState extends State<ChaiChaiApp> {
     setState(() {});
   }
 
+  String? _promptedFor;
+
+  /// A newer build was found (startup check or phone console): offer it once, from anywhere
+  /// except the player. The dialog defaults to "later" so a stray OK never interrupts.
+  void _onUpdateFound() {
+    final info = _services.update.available.value;
+    if (info == null || _promptedFor == info.label || info.apkUrl == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final ctx = rootNavigatorKey.currentContext;
+      if (!mounted || ctx == null || _router.state.uri.path.startsWith('/player/') || _services.update.busy) return;
+      _promptedFor = info.label;
+      final go = await confirmTv(ctx, '发现新版本 ${info.label}', info.notes.isEmpty ? '是否现在下载并安装？设置和登录都会保留。' : '${info.notes}\n\n是否现在下载并安装？设置和登录都会保留。', ok: '立即更新');
+      if (!go || !mounted) return;
+      _router.push('/settings/about');
+      try {
+        widget.app.toast(await _services.update.downloadAndInstall(info));
+      } catch (e) {
+        widget.app.toast('$e', error: true);
+      }
+    });
+  }
+
   @override
   void dispose() {
+    _services.update.available.removeListener(_onUpdateFound);
     widget.app.settings.removeListener(_onAppearanceSettings);
     _services.navigate = null;
     if (widget.svc == null) unawaited(_services.shutdown().whenComplete(widget.app.dispose));

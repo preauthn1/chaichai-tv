@@ -336,7 +336,7 @@ class ConsoleServer {
     'trakt': {'authorized': svc.trakt.accessToken != null, 'username': svc.trakt.username},
     'webdav': app.settings.blob<Map>('webdav.last'),
     'dlna': {'running': svc.dlna.running, 'name': app.settings.s('dlna.name')},
-    'update': svc.update.available.value == null ? null : {'version': svc.update.available.value!.version, 'notes': svc.update.available.value!.notes},
+    'update': svc.update.available.value == null ? null : {'version': svc.update.available.value!.label, 'notes': svc.update.available.value!.notes},
   };
 
   Router _router() {
@@ -698,7 +698,17 @@ class ConsoleServer {
       '/api/update/check',
       _api((_) async {
         final u = await svc.update.check();
-        return {'version': u?.version, 'notes': u?.notes, 'current': app.appVersion};
+        return {'version': u?.label, 'notes': u?.notes, 'current': '${app.appVersion}（构建 ${app.appBuild}）'};
+      }),
+    );
+    // Starts download + install on the TV; the TV shows the system installer to confirm.
+    r.post(
+      '/api/update/install',
+      _api((_) async {
+        final u = svc.update.available.value ?? await svc.update.check();
+        if (u == null) return {'started': false, 'message': '已是最新版本'};
+        unawaited(svc.update.downloadAndInstall(u).then(app.toast, onError: (Object e) => app.toast('$e', error: true)));
+        return {'started': true, 'message': '电视正在下载 ${u.label}，完成后请在电视上确认安装'};
       }),
     );
     r.post('/api/memory/clear', _api((_) async => {'cleared': await app.memory.clear()}));

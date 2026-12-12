@@ -11,6 +11,7 @@ import '../../app/app_state.dart';
 import '../../app/services.dart';
 import '../../app/theme.dart';
 import '../../app/ui/tv_widgets.dart';
+import '../../data/extra/update.dart';
 import 'settings_page.dart';
 
 Widget _card(BuildContext context, {required List<Widget> children}) {
@@ -385,43 +386,49 @@ class AboutPage extends StatefulWidget {
 class _AboutPageState extends State<AboutPage> {
   bool _checking = false;
 
+  UpdateService get _u => widget.svc.update;
+
+  Future<void> _check() async {
+    setState(() => _checking = true);
+    try {
+      final r = await _u.check();
+      if (r == null) widget.app.toast('已是最新版本');
+    } catch (e) {
+      widget.app.toast('$e', error: true);
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  Future<void> _install(UpdateInfo info) async {
+    try {
+      widget.app.toast(await _u.downloadAndInstall(info));
+    } catch (e) {
+      widget.app.toast('$e', error: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final u = widget.svc.update;
+    final app = widget.app;
     return SettingsFrame(
       title: '关于与更新',
       phonePurpose: null,
       child: ValueListenableBuilder(
-        valueListenable: u.progress,
+        valueListenable: _u.progress,
         builder: (context, prog, _) => ListView(
           children: [
             _card(
               context,
               children: [
-                Text('柴柴TV ${widget.app.appVersion}', style: context.type.subtitle),
+                Text('柴柴TV ${app.appVersion}（构建 ${app.appBuild}）', style: context.type.subtitle),
                 const SizedBox(height: 4),
                 Text('Emby / Jellyfin 的 Android TV 客户端。弹幕、mihomo 节点（仅本应用）、手机扫码配置、Trakt、WebDAV、DLNA。', style: context.type.caption),
-                Text('更新源：github.com/${widget.app.settings.s('update.repo')}', style: context.type.caption),
+                Text('更新源：github.com/${app.settings.s('update.repo')} · ${app.settings.s('update.channel') == 'stable' ? '正式版' : '每次构建'}', style: context.type.caption),
                 const SizedBox(height: 12),
                 Row(
                   children: [
-                    TvButton(
-                      label: _checking ? '检查中…' : '检查更新',
-                      autofocus: true,
-                      onPressed: _checking || prog != null
-                          ? null
-                          : () async {
-                              setState(() => _checking = true);
-                              try {
-                                final r = await u.check();
-                                if (r == null) widget.app.toast('已是最新版本');
-                              } catch (e) {
-                                widget.app.toast('$e', error: true);
-                              } finally {
-                                if (mounted) setState(() => _checking = false);
-                              }
-                            },
-                    ),
+                    TvButton(label: _checking ? '检查中…' : '检查更新', autofocus: true, onPressed: _checking || prog != null ? null : _check),
                     const SizedBox(width: 10),
                     TvButton(label: '更新设置', onPressed: () => context.push('/settings/s/about')),
                   ],
@@ -429,27 +436,32 @@ class _AboutPageState extends State<AboutPage> {
               ],
             ),
             ValueListenableBuilder(
-              valueListenable: u.available,
+              valueListenable: _u.available,
               builder: (context, info, _) => info == null
                   ? const SizedBox.shrink()
                   : _card(
                       context,
                       children: [
-                        Text('新版本 ${info.version}', style: context.type.subtitle),
+                        Text('新版本 ${info.label}', style: context.type.subtitle),
                         const SizedBox(height: 6),
-                        Text(info.notes.isEmpty ? '（无更新说明）' : info.notes, maxLines: 10, overflow: TextOverflow.ellipsis, style: context.type.caption),
+                        Text(info.notes.isEmpty ? '（无更新说明）' : info.notes, maxLines: 8, overflow: TextOverflow.ellipsis, style: context.type.caption),
                         const SizedBox(height: 12),
                         if (prog != null) PadBottom(10, child: ProgressBar(value: prog * 100)),
+                        ValueListenableBuilder(
+                          valueListenable: _u.status,
+                          builder: (context, st, _) => st == null ? const SizedBox.shrink() : PadBottom(10, child: Text(st, style: context.type.caption)),
+                        ),
                         Row(
                           children: [
                             if (prog == null)
                               TvButton(
-                                label: info.apkUrl == null ? '无适用安装包' : '下载并安装${info.size > 0 ? '（${formatBytes(info.size)}）' : ''}',
+                                label: info.apkUrl == null ? '无适用于本机的安装包' : '下载并安装${info.size > 0 ? '（${formatBytes(info.size)}）' : ''}',
                                 primary: true,
-                                onPressed: info.apkUrl == null ? null : () => u.downloadAndInstall(info).catchError((e) => widget.app.toast('$e', error: true)),
+                                autofocus: true,
+                                onPressed: info.apkUrl == null ? null : () => _install(info),
                               )
                             else
-                              TvButton(label: '取消下载', onPressed: u.cancel),
+                              TvButton(label: '取消下载', autofocus: true, onPressed: _u.cancel),
                           ],
                         ),
                       ],
